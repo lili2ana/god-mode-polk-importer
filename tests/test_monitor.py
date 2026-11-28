@@ -151,33 +151,11 @@ class DiagnosticTests(unittest.TestCase):
 
 
 
-class SmokeTests(unittest.TestCase):
-    def test_smoke_is_explicit_and_slack_only(self):
-        import monitor
-        from unittest.mock import patch
-        with patch.object(monitor, 'send_webhook') as send:
-            monitor.webhook_smoke('https://hooks.slack.com/services/test', 'slack')
-            send.assert_called_once_with('https://hooks.slack.com/services/test', 'slack', monitor.SMOKE_MESSAGE)
-            self.assertIn('TEST ONLY', monitor.SMOKE_MESSAGE)
-            with self.assertRaises(ValueError):
-                monitor.webhook_smoke('https://discord.com/api/webhooks/test', 'discord')
-            self.assertEqual(1, send.call_count)
-
-    def test_smoke_does_not_touch_snapshot_or_database(self):
-        import monitor
-        from unittest.mock import patch
-        with patch.object(monitor, 'send_webhook'), patch.object(monitor, 'save_state') as save, patch.object(monitor, 'check_supabase') as db:
-            monitor.webhook_smoke('https://hooks.slack.com/services/test', 'slack')
-            save.assert_not_called()
-            db.assert_not_called()
-
-
-    def test_smoke_claim_is_uploaded_before_delivery(self):
+class SmokeRetirementTests(unittest.TestCase):
+    def test_no_scheduled_smoke_delivery(self):
         from pathlib import Path
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/god-mode-ci-watch.yml').read_text()
-        self.assertIn('god-mode-webhook-smoke-v1-attempt', workflow)
-        self.assertLess(workflow.index('name: Persist smoke attempt claim'), workflow.index('name: Deliver controlled Slack smoke test'))
-        self.assertIn("steps.smoke_gate.outputs.send == 'true'", workflow)
-        self.assertIn('if-no-files-found: error', workflow)
+        self.assertNotIn('smoke_gate', workflow)
+        self.assertNotIn('monitor.webhook_smoke', workflow)
 
 if __name__=='__main__':unittest.main()

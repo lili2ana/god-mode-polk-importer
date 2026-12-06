@@ -8,7 +8,7 @@ from run_lee_nwi_local_postgis import open_staging_connection, read_database_dsn
 
 RELATIONS = (
     'lee_parcel_geometry_postgis', 'lee_parcel_geometry_reconciliation',
-    'fema_nfhl_static_datasets', 'fema_nfhl_hazard_polygons',
+    'fema_nfhl_static_datasets', 'fema_nfhl_hazard_polygons', 'fema_nfhl_source_quarantine',
     'lee_parcel_fema_intersections', 'nwi_static_datasets',
     'nwi_wetlands_polygons', 'lee_parcel_nwi_intersections',
     'lee_tax_report_import_observations', 'lee_verified_owner_valuation',

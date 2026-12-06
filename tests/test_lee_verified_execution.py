@@ -24,9 +24,9 @@ class VerifiedExecutionTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
             self.assertNotIn(DSN, call.args[0])
-            self.assertNotIn('PGPASSWORD', call.kwargs['env'])
-            self.assertNotIn('PGHOST', call.kwargs['env'])
-            self.assertEqual(call.kwargs['env']['PGDATABASE'], DSN)
+            self.assertEqual(call.kwargs['env']['PGPASSWORD'], 'fixture')
+            self.assertEqual(call.kwargs['env']['PGHOST'], 'db.ltwqgkcblvtscgldxvjw.supabase.co')
+            self.assertEqual(call.kwargs['env']['PGDATABASE'], 'postgres')
             self.assertFalse(any('migrations' in a for a in call.args[0]))
 
     def test_wrong_database_prevents_assertion_execution(self):

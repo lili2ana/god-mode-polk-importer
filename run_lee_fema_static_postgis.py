@@ -236,7 +236,7 @@ def read_fema_layer(path, bbox_4326):
     return gdf.to_crs('EPSG:4326'),fields
 
 
-def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns):
+def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns, refresh=False):
     if not download_url_allowed(source_url) or product_id != FEMA_PRODUCT:
         raise NFHLInputError('Not the official FEMA Lee County MSC product')
     from psycopg2.extras import execute_values
@@ -248,8 +248,10 @@ def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns):
           SET source_url=EXCLUDED.source_url
           RETURNING dataset_id,load_status''',(product_id,source_url,archive_sha256))
         dataset_id,status=cur.fetchone()
-        if status=='VALIDATED':
+        if status=='VALIDATED' and not refresh:
             conn.rollback();return dataset_id,0
+        cur.execute('DELETE FROM god_mode_ops.lee_parcel_fema_intersections WHERE local_dataset_id=%s',(dataset_id,))
+        cur.execute('DELETE FROM god_mode_ops.fema_nfhl_hazard_polygons WHERE dataset_id=%s',(dataset_id,))
         required={name:columns[name] for name in ('FLD_ZONE','FLD_AR_ID','SFHA_TF')}
         fld_subtype=columns.get('ZONE_SUBTY')
         rows=[];seen=set()
@@ -275,19 +277,19 @@ def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns):
                 (dataset_id,source_fld_ar_id,fld_zone,zone_subty,sfha_tf,geom)
                 VALUES %s''',rows[pos:pos+250],template="(%s,%s,%s,%s,%s,extensions.ST_Multi(extensions.ST_GeomFromText(%s,4326)))")
         cur.execute('''UPDATE god_mode_ops.fema_nfhl_static_datasets
-            SET load_status='VALIDATED',feature_count=%s WHERE dataset_id=%s''',(len(rows),dataset_id))
+            SET load_status='VALIDATED',retrieved_at=now(),feature_count=%s WHERE dataset_id=%s''',(len(rows),dataset_id))
     conn.commit()
     return dataset_id,len(rows)
 
 
-def run_local_intersection(conn, dataset_id, limit=25):
+def run_local_intersection(conn, dataset_id, limit=25, after='', return_cursor=False):
     from psycopg2.extras import Json,execute_values
     with conn.cursor() as cur:
         cur.execute('''SELECT parcel_id,extensions.ST_AsBinary(geom)
           FROM god_mode_ops.lee_parcel_geometry_postgis p
-          WHERE NOT EXISTS (SELECT 1 FROM god_mode_ops.lee_parcel_fema_intersections e
-                            WHERE e.parcel_id=p.parcel_id)
-          ORDER BY parcel_id LIMIT %s''',(limit,))
+          WHERE p.parcel_id > %s AND NOT EXISTS (SELECT 1 FROM god_mode_ops.lee_parcel_fema_intersections e
+                            WHERE e.parcel_id=p.parcel_id AND e.local_dataset_id=%s)
+          ORDER BY parcel_id LIMIT %s''',(after,dataset_id,limit))
         candidates=cur.fetchall()
         cur.execute("SELECT source_url,load_status FROM god_mode_ops.fema_nfhl_static_datasets WHERE dataset_id=%s",(dataset_id,))
         meta=cur.fetchone()
@@ -317,14 +319,21 @@ def run_local_intersection(conn, dataset_id, limit=25):
               (parcel_id,fema_flood_zone,fema_flood_category,sfha_overlap_pct,
                mixed_zones,review_status,overlap_breakdown,source_feature_count,
                source_url,local_dataset_id,fema_coverage_pct)
-              VALUES %s ON CONFLICT(parcel_id) DO NOTHING''',rows)
+              VALUES %s ON CONFLICT(parcel_id) DO UPDATE SET
+              fema_flood_zone=EXCLUDED.fema_flood_zone,fema_flood_category=EXCLUDED.fema_flood_category,
+              sfha_overlap_pct=EXCLUDED.sfha_overlap_pct,mixed_zones=EXCLUDED.mixed_zones,
+              review_status=EXCLUDED.review_status,overlap_breakdown=EXCLUDED.overlap_breakdown,
+              source_feature_count=EXCLUDED.source_feature_count,source_url=EXCLUDED.source_url,
+              local_dataset_id=EXCLUDED.local_dataset_id,fema_coverage_pct=EXCLUDED.fema_coverage_pct,
+              source_checked_at=now()''',rows)
             cur.execute('''UPDATE god_mode_ops.lee_parcel_api_jobs
               SET job_status='PARTIAL_LOCAL_FEMA_EVIDENCE_VERIFIED',
                   parcels_processed=(SELECT COUNT(*) FROM god_mode_ops.lee_parcel_fema_intersections),
                   endpoint_verified=true,block_reason=NULL,updated_at=now()
               WHERE source_name='FEMA_NFHL' ''')
     conn.commit()
-    return len(candidates),len(rows),incomplete
+    result = (len(candidates),len(rows),incomplete)
+    return (*result, candidates[-1][0] if candidates else after) if return_cursor else result
 
 
 def main(argv=None):
@@ -335,6 +344,8 @@ def main(argv=None):
     p.add_argument('--write',action='store_true',help='Allow writing to staging only')
     p.add_argument('--intersect-only',action='store_true',help='Use an already VALIDATED local FEMA dataset')
     p.add_argument('--intersect-limit',type=int,default=25)
+    p.add_argument('--refresh-source',action='store_true',help='Rebuild the current official archive subset and its evidence')
+    p.add_argument('--scan-all',action='store_true',help='Advance through all cached parcels in bounded batches')
     args=p.parse_args(argv)
     if not 1<=args.intersect_limit<=500:
         p.error('--intersect-limit must be 1..500')
@@ -370,12 +381,18 @@ def main(argv=None):
                 if not args.write:
                     print('DRY RUN ONLY: No database writes or parcel classification.')
                     return 0
-                dataset_id,loaded=load_dataset(conn,FEMA_SOURCE_URL,FEMA_PRODUCT,digest,frame,cols)
+                dataset_id,loaded=load_dataset(conn,FEMA_SOURCE_URL,FEMA_PRODUCT,digest,frame,cols,refresh=args.refresh_source)
                 print('Verified official static NFHL hazard polygons saved:',loaded)
         if not args.write:
             print('DRY RUN ONLY: No local intersections persisted.')
             return 0
-        attempted,saved,unverified=run_local_intersection(conn,dataset_id,args.intersect_limit)
+        attempted=saved=unverified=0
+        cursor=''
+        while True:
+            a,b,c,cursor=run_local_intersection(conn,dataset_id,args.intersect_limit,after=cursor,return_cursor=True)
+            attempted+=a; saved+=b; unverified+=c
+            if not args.scan_all or a < args.intersect_limit:
+                break
         print(f'Local PostGIS ST_Intersects attempted={attempted}, verified={saved}, incomplete_coverage={unverified}')
         print('No ownership, wetlands, recorded access, delinquency, qualification or outreach changes.')
         return 0 if unverified==0 else 1

@@ -1,7 +1,7 @@
 name: Lee verified staging execution
 on:
   push:
-    branches: [codex/verified-staging-execution]
+    branches: [codex/verified-staging-execution, codex/fema-source-quarantine]
   workflow_dispatch:
   schedule:
     - cron: '17 8 * * 0'
@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        layer: [fema, nwi]
+        layer: ${{ github.ref == 'refs/heads/codex/fema-source-quarantine' && fromJSON('["fema"]') || fromJSON('["fema","nwi"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:

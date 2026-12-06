@@ -37,7 +37,7 @@ class VerifiedExecutionTests(unittest.TestCase):
 
     def test_fema_incomplete_batch_advances_to_later_parcels(self):
         conn = MagicMock()
-        conn.cursor.return_value.__enter__.return_value.fetchone.return_value = ('dataset',)
+        conn.cursor.return_value.__enter__.return_value.fetchone.side_effect = [('dataset',), (500,)]
         with patch.dict('os.environ', {'STAGING_SUPABASE_DB_URL': DSN}), \
              patch.object(fema, 'open_staging_connection', return_value=conn), \
              patch.object(fema, 'run_local_intersection', side_effect=[
@@ -46,6 +46,29 @@ class VerifiedExecutionTests(unittest.TestCase):
         self.assertEqual(result, 1)  # partial evidence remains a failure, even after later success
         self.assertEqual(intersect.call_args_list[1].kwargs['after'], 'p500')
         self.assertEqual(intersect.call_count, 2)
+
+    def test_source_quarantine_keeps_invalid_rings_unmodified(self):
+        from shapely.geometry import Polygon, Point
+        from shapely import wkt
+        poly = Polygon([(-81.7,26.5),(-81.6,26.6),(-81.7,26.6),(-81.6,26.5),(-81.7,26.5)])
+        before = poly.wkb
+        digest, reason, bounds = fema.source_quarantine(poly)
+        self.assertEqual(poly.wkb, before)
+        self.assertEqual(len(digest),64)
+        self.assertIn('intersection',reason.lower())
+        envelope = wkt.loads(bounds)
+        self.assertTrue(envelope.is_valid)
+        self.assertEqual(envelope.bounds, poly.bounds)
+        self.assertTrue(all(envelope.covers(Point(x,y)) for x,y in poly.exterior.coords))
+        with self.assertRaises(fema.NFHLInputError):
+            fema._checked(poly)
+
+    def test_unbounded_or_wrong_region_geometry_still_blocks_entire_import(self):
+        from shapely.geometry import Polygon, LineString
+        for poly in (None, Polygon(), LineString([(0,0),(1,1)]),
+                     Polygon([(0,0),(1,0),(1,1),(0,0)])):
+            with self.assertRaises(fema.NFHLInputError):
+                fema.source_quarantine(poly)
 
     def test_report_does_not_confuse_zero_work_with_complete_evidence(self):
         conn = MagicMock()

@@ -261,7 +261,7 @@ def read_bbox_features(path, layer, crs, typ, attr, bbox, size=1500):
             return
 
 
-def import_dataset(conn, archive_path, unpack_dir, digest):
+def import_dataset(conn, archive_path, unpack_dir, digest, refresh=False):
     from psycopg2.extras import execute_values
     path=unpack_geopackage(archive_path,unpack_dir)
     layer,crs,typ,attr=select_wetlands_layer(path)
@@ -274,9 +274,11 @@ def import_dataset(conn, archive_path, unpack_dir, digest):
           SET source_url=EXCLUDED.source_url
           RETURNING dataset_id,load_status''',(NWI_SOURCE_URL,digest))
         dataset_id,status=cur.fetchone()
-        if status=='VALIDATED':
+        if status=='VALIDATED' and not refresh:
             conn.rollback()
             return dataset_id,0
+        cur.execute("UPDATE god_mode_ops.nwi_static_datasets SET load_status='LOADING',validated_at=NULL WHERE dataset_id=%s",(dataset_id,))
+        cur.execute('DELETE FROM god_mode_ops.lee_parcel_nwi_intersections WHERE dataset_id=%s',(dataset_id,))
         cur.execute('DELETE FROM god_mode_ops.nwi_wetlands_polygons WHERE dataset_id=%s',(dataset_id,))
     conn.commit()
     count,batch_rows=0,[]
@@ -300,7 +302,7 @@ def import_dataset(conn, archive_path, unpack_dir, digest):
         raise NWIError('No NWI polygons in Lee bounding box; cannot validate source')
     with conn.cursor() as cur:
         cur.execute('''UPDATE god_mode_ops.nwi_static_datasets SET
-          load_status='VALIDATED',feature_count=(SELECT count(*) FROM god_mode_ops.nwi_wetlands_polygons WHERE dataset_id=%s),
+          load_status='VALIDATED',retrieved_at=now(),feature_count=(SELECT count(*) FROM god_mode_ops.nwi_wetlands_polygons WHERE dataset_id=%s),
           validated_at=now() WHERE dataset_id=%s''',(dataset_id,dataset_id))
     conn.commit()
     return dataset_id,count
@@ -325,7 +327,7 @@ def intersect_parcels(conn,dataset_id,source_url,limit,write=False):
               JOIN god_mode_ops.lee_parcel_qualification_screening s USING(parcel_id)
               LEFT JOIN god_mode_ops.lee_parcel_nwi_intersections i
                 ON i.parcel_id=p.parcel_id AND i.dataset_id=%s
-              WHERE s.county='Lee County' AND s.qualification_status='PENDING_SCREENING'
+              WHERE s.county='Lee County'
               AND i.parcel_id IS NULL AND p.parcel_id>%s
               ORDER BY p.parcel_id LIMIT %s''',(dataset_id,cursor,min(100,limit-processed)))
             ids=[r[0] for r in cur.fetchall()]
@@ -376,6 +378,7 @@ def main(argv=None):
     parser.add_argument('--official-source-confirmed', action='store_true',
                         help='Confirm that a local archive came from the FWS Florida download link')
     parser.add_argument('--download-dir', type=Path)
+    parser.add_argument('--refresh-source',action='store_true')
     parser.add_argument('--import-only', action='store_true')
     parser.add_argument('--intersect-only', action='store_true')
     parser.add_argument('--limit', type=int,default=25)
@@ -401,7 +404,7 @@ def main(argv=None):
                 digest=sha256_file(archive) if opts.archive else download_archive(archive)
                 if opts.archive:
                     validate_archive(archive)
-                dataset_id,count=import_dataset(conn,archive,base/'unpacked',digest)
+                dataset_id,count=import_dataset(conn,archive,base/'unpacked',digest,refresh=opts.refresh_source)
                 print('VALIDATED NWI dataset',dataset_id,'features loaded around Lee queue:',count)
         if not opts.import_only:
             dataset_id,source_url=validated_dataset(conn)

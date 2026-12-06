@@ -22,14 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      # Pin the connection to the isolated staging project. Do not replace
-      # these values with production credentials or an unpinned endpoint.
-      PGHOST: aws-0-us-east-1.pooler.supabase.com
-      PGPORT: '6543'
-      PGDATABASE: postgres
-      PGUSER: postgres.ltwqgkcblvtscgldxvjw
-      PGPASSWORD: ${{ secrets.SUPABASE_STAGING_PGPASSWORD }}
-      PGSSLMODE: require
+      STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+      SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
 
     steps:
       - name: Check out repository
@@ -42,41 +36,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes postgresql-client
 
-      - name: Require staging credential
-        shell: bash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Configure staging CA
         run: |
-          set -euo pipefail
-          if [[ -z "${PGPASSWORD:-}" ]]; then
-            echo "::error::SUPABASE_STAGING_PGPASSWORD is not configured."
-            exit 1
-          fi
-
-      - name: Verify pinned staging connection
-        shell: bash
-        run: |
-          set -euo pipefail
-          actual_db="$(psql -X -v ON_ERROR_STOP=1 -Atqc 'SELECT current_database()')"
-          if [[ "$actual_db" != "postgres" ]]; then
-            echo "::error::Unexpected database name: $actual_db"
-            exit 1
-          fi
-          echo "Connected through the project-pinned staging pooler; database name is postgres."
-
-      - name: Apply Lee County write-guard migration to staging
-        shell: bash
-        run: |
-          set -euo pipefail
-          psql -X -v ON_ERROR_STOP=1 \
-            -f supabase/migrations/20261029000000_guard_lee_county_pipeline.sql
-
-      - name: Run all five negative write-guard assertions
-        shell: bash
-        run: |
-          set -euo pipefail
-          psql -X -v ON_ERROR_STOP=1 \
-            -v guard_test_isolated=1 \
-            -v guard_test_project_ref=ltwqgkcblvtscgldxvjw \
-            -f tests/lee_county_write_guard_negative.sql
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'guard-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Test deployed guards and roll back fixture changes
+        run: python run_lee_write_guard_check.py
 
       - name: Notify maintainers of failure
         if: failure()

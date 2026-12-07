@@ -48,5 +48,16 @@ class NativeTaxTests(unittest.TestCase):
         rows=target_snapshot(data,['01432000000010000'],2025)
         self.assertEqual(rows[0]['reported_status'],'UNKNOWN')
 
+    def test_multiple_bill_rows_are_quarantined_without_summing_or_choosing_one(self):
+        with self.path.open('a',encoding='utf-8',newline='') as f:
+            writer=csv.DictWriter(f,fieldnames=HEADERS)
+            writer.writerow(dict(self.row,**{'Balance Amount':'456.78'}))
+        data,_=parse_native(self.path,2025,2,date(2026,12,6))
+        r=next(iter(data.values()))
+        self.assertEqual(r['reported_status'],'UNKNOWN')
+        self.assertIsNone(r['amount_due'])
+        self.assertEqual(r['native_status']['source_row_count'],2)
+        self.assertTrue(r['native_status']['needs_bill_component_reconciliation'])
+
 
 if __name__=='__main__':unittest.main()

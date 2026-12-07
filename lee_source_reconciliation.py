@@ -39,10 +39,12 @@ class SourceReconciliationError(ValueError):
 
 
 def _validated_ids(values, pattern, maximum):
-    if len(values) > maximum or len(values) != len(set(values)):
+    if len(values) > maximum:
         raise SourceReconciliationError('Unexpected identifier count or duplicate identifier')
     if not all(isinstance(v, str) and re.fullmatch(pattern, v) for v in values):
         raise SourceReconciliationError('Unexpected identifier format')
+    if len(values) != len(set(values)):
+        raise SourceReconciliationError('Unexpected identifier count or duplicate identifier')
     return values
 
 
@@ -77,6 +79,8 @@ def _read_json(session, url, params, timeout=30):
         raise SourceReconciliationError('Source error or truncated result')
     if not isinstance(obj.get('features'), list):
         raise SourceReconciliationError('Missing feature collection')
+    if not all(isinstance(feature, dict) for feature in obj['features']):
+        raise SourceReconciliationError('Malformed feature collection')
     return obj, hashlib.sha256(response.content).hexdigest()
 
 

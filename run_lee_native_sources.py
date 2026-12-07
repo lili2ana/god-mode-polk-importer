@@ -48,14 +48,14 @@ def store_tax(conn, records, manifest, targets):
           values,template='(%s::uuid,%s,%s,%s,%s,%s::numeric,false,%s::jsonb)')
     conn.commit()
     return dict(target_observations=len(snapshot),matched_unpaid=sum(r['reported_status']=='UNPAID' for r in snapshot),
-                absent_unknown=sum(r['reported_status']=='UNKNOWN' for r in snapshot),active_distress_verified=0)
+                absent_unknown=sum(r['native_status'].get('present_in_report') is False for r in snapshot),
+                ambiguous_bill_groups=sum(bool(r['native_status'].get('needs_bill_component_reconciliation')) for r in snapshot),
+                active_distress_verified=0)
 
 
 def store_appraiser(conn, records, manifest, targets):
     from psycopg2.extras import execute_values, Json
     consistent=[r for r in records if r['appraiser_source_reconciled']]
-    if not consistent:
-        raise ValueError('No current owner/explicit-year value reconciliation succeeded')
     manifest=dict(manifest,mode='LEE_APPRAISER_NATIVE_DUAL_ROLL_V1',deed_vesting_verified=False,
                   signatory_authority_verified=False)
     report_date=manifest['monthly']['source_export_date']
@@ -82,23 +82,24 @@ def store_appraiser(conn, records, manifest, targets):
             AND o.parcel_id=ANY(%s)""",(targets,))
         values=[(r['normalized_strap'],r['owner_name'],r['site_address'],r['just_value'],
                  r['valuation_year'],MONTHLY_URL,report_date,batch) for r in consistent]
-        execute_values(cur,"""INSERT INTO god_mode_ops.lee_verified_owner_valuation
-          (parcel_id,owner_name,current_site_address,appraiser_just_value_usd,valuation_year,
-           source_authority,source_url,source_checked_at,verification_status,verified_at,import_batch_id)
-          SELECT s.parcel_id,v.owner_name,v.site_address,v.just_value,v.valuation_year,
-            'LEE_PROPERTY_APPRAISER',v.source_url,v.checked_at,'VERIFIED_SOURCE',now(),v.batch_id
-          FROM (VALUES %s) v(strap,owner_name,site_address,just_value,valuation_year,source_url,checked_at,batch_id)
-          JOIN god_mode_ops.lee_parcel_qualification_screening s
-            ON regexp_replace(upper(s.parcel_id),'[-.[:space:]]','','g')=v.strap AND s.county='Lee County'
-          ON CONFLICT(parcel_id) DO UPDATE SET owner_name=EXCLUDED.owner_name,
-            current_site_address=EXCLUDED.current_site_address,appraiser_just_value_usd=EXCLUDED.appraiser_just_value_usd,
-            valuation_year=EXCLUDED.valuation_year,source_url=EXCLUDED.source_url,
-            source_checked_at=EXCLUDED.source_checked_at,verification_status='VERIFIED_SOURCE',
-            verified_at=now(),import_batch_id=EXCLUDED.import_batch_id
-          WHERE EXISTS(SELECT 1 FROM god_mode_ops.lee_appraiser_import_batches old
-            WHERE old.batch_id=god_mode_ops.lee_verified_owner_valuation.import_batch_id
-            AND old.source_manifest->>'mode'='LEE_APPRAISER_NATIVE_DUAL_ROLL_V1')""",values,
-          template='(%s,%s,%s,%s::numeric,%s::integer,%s,%s::timestamptz,%s::uuid)')
+        if values:
+            execute_values(cur,"""INSERT INTO god_mode_ops.lee_verified_owner_valuation
+              (parcel_id,owner_name,current_site_address,appraiser_just_value_usd,valuation_year,
+               source_authority,source_url,source_checked_at,verification_status,verified_at,import_batch_id)
+              SELECT s.parcel_id,v.owner_name,v.site_address,v.just_value,v.valuation_year,
+                'LEE_PROPERTY_APPRAISER',v.source_url,v.checked_at,'VERIFIED_SOURCE',now(),v.batch_id
+              FROM (VALUES %s) v(strap,owner_name,site_address,just_value,valuation_year,source_url,checked_at,batch_id)
+              JOIN god_mode_ops.lee_parcel_qualification_screening s
+                ON regexp_replace(upper(s.parcel_id),'[-.[:space:]]','','g')=v.strap AND s.county='Lee County'
+              ON CONFLICT(parcel_id) DO UPDATE SET owner_name=EXCLUDED.owner_name,
+                current_site_address=EXCLUDED.current_site_address,appraiser_just_value_usd=EXCLUDED.appraiser_just_value_usd,
+                valuation_year=EXCLUDED.valuation_year,source_url=EXCLUDED.source_url,
+                source_checked_at=EXCLUDED.source_checked_at,verification_status='VERIFIED_SOURCE',
+                verified_at=now(),import_batch_id=EXCLUDED.import_batch_id
+              WHERE EXISTS(SELECT 1 FROM god_mode_ops.lee_appraiser_import_batches old
+                WHERE old.batch_id=god_mode_ops.lee_verified_owner_valuation.import_batch_id
+                AND old.source_manifest->>'mode'='LEE_APPRAISER_NATIVE_DUAL_ROLL_V1')""",values,
+              template='(%s,%s,%s,%s::numeric,%s::integer,%s,%s::timestamptz,%s::uuid)')
         cur.execute("SELECT count(*) FROM god_mode_ops.lee_verified_owner_valuation WHERE import_batch_id=%s AND verification_status='VERIFIED_SOURCE'",(batch,))
         verified=cur.fetchone()[0]
     conn.commit()
@@ -114,8 +115,9 @@ def main(argv=None):
     parser.add_argument('--write',action='store_true')
     args=parser.parse_args(argv)
     now=datetime.now(timezone.utc)
-    conn=open_staging_connection(read_database_dsn())
+    conn=None
     try:
+        conn=open_staging_connection(read_database_dsn())
         targets=read_targets(conn)
         if args.source=='tax':
             from export_lee_tax_public_ui import export_report
@@ -134,16 +136,23 @@ def main(argv=None):
                 raise ValueError('Official appraiser files changed after download')
             manifest['monthly']['http']=monthly_http; manifest['annual']['http']=annual_http
             result=store_appraiser(conn,records,manifest,targets) if args.write else dict(dry_run=True,reconciled=manifest['reconciled'])
-        report=dict(source=args.source,checked_at=now.isoformat(),result=result,manifest=manifest,
+        report=dict(source=args.source,execution_status='EXECUTED' if args.write else 'DRY_RUN',
+                    checked_at=now.isoformat(),result=result,manifest=manifest,
                     outreach_sent=0,crm_exports=0)
         args.output.parent.mkdir(parents=True,exist_ok=True)
         args.output.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
         print(json.dumps(report,indent=2))
-    except Exception:
-        conn.rollback()
+    except Exception as exc:
+        if conn is not None:
+            conn.rollback()
+        args.output.parent.mkdir(parents=True,exist_ok=True)
+        args.output.write_text(json.dumps(dict(source=args.source,execution_status='BLOCKED',
+            checked_at=now.isoformat(),error_type=type(exc).__name__,outreach_sent=0,crm_exports=0),
+            indent=2)+'\n',encoding='utf-8')
         raise
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return 0
 
 

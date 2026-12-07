@@ -23,18 +23,18 @@ def parse_native(path: Path, year: int, expected_count: int, observed: date):
         raise ValueError('Invalid selected tax report scope')
     if not path.is_file() or not 100 <= path.stat().st_size <= 25_000_000:
         raise ValueError('Native CSV is missing or exceeds its size cap')
-    result = {}
+    result = {}; source_rows = 0
     with path.open(encoding='utf-8-sig',newline='') as f:
         reader = csv.DictReader(f)
         if reader.fieldnames != HEADERS:
             raise ValueError('Native tax report layout changed')
         for row in reader:
-            if len(result) >= expected_count or None in row or any(v is None for v in row.values()):
+            source_rows += 1
+            if source_rows > expected_count or None in row or any(v is None for v in row.values()):
                 raise ValueError('Malformed or excessive native tax report rows')
             strap = normalize_strap(row['Account Number'])
             if (row['Tax Yr'] != str(year) or row['Balance Status'] != 'Unpaid'
-                or row['Cert Status'] not in CERT_STATUSES or row['Deed Status'] not in DEED_STATUSES
-                or strap in result):
+                or row['Cert Status'] not in CERT_STATUSES or row['Deed Status'] not in DEED_STATUSES):
                 raise ValueError('Native report filter, status or identity mismatch')
             try:
                 amount = Decimal(row['Balance Amount'].replace(',','').replace('$','').strip())
@@ -42,12 +42,21 @@ def parse_native(path: Path, year: int, expected_count: int, observed: date):
                 raise ValueError('Invalid native balance') from exc
             if not amount.is_finite() or amount < 0 or amount.as_tuple().exponent < -2:
                 raise ValueError('Invalid native balance')
+            if strap in result:
+                previous=result[strap]
+                previous['reported_status']='UNKNOWN'
+                previous['amount_due']=None
+                previous['native_status']={
+                    'selected_report':'Delinquent Real Property','present_in_report':True,
+                    'source_row_count':previous['native_status'].get('source_row_count',1)+1,
+                    'needs_bill_component_reconciliation':True,'active_distress_verified':False}
+                continue
             result[strap] = dict(normalized_strap=strap,tax_year=year,reported_status='UNPAID',
                 amount_due=str(amount),delinquent_claimed=False,
                 native_status={'balance_status':row['Balance Status'],'certificate_status':row['Cert Status'],
                     'deed_status':row['Deed Status'],'selected_report':'Delinquent Real Property',
                     'active_distress_verified':False})
-    if len(result) != expected_count:
+    if source_rows != expected_count:
         raise ValueError('CSV row count does not reconcile to the visible report count')
     return result, hashlib.sha256(path.read_bytes()).hexdigest()
 

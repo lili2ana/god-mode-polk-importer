@@ -54,7 +54,7 @@ class SourceReconciliationTests(unittest.TestCase):
 
     def test_identity_format_and_scope_limit_reject_before_any_network_call(self):
         session = Mock()
-        cases = [["x' OR 1=1--"], [STRAP, STRAP], ['A'*17] * 1001]
+        cases = [["x' OR 1=1--"], [STRAP, STRAP], ['A'*17] * 1001, [{}]]
         for ids in cases:
             with self.subTest(ids_count=len(ids)):
                 with self.assertRaises(reconcile.SourceReconciliationError):
@@ -64,7 +64,8 @@ class SourceReconciliationTests(unittest.TestCase):
 
     def test_truncated_or_error_source_cannot_report_absent_parcels(self):
         for obj in ({'features': [], 'exceededTransferLimit': True},
-                    {'error': {'message': 'backend failed'}}, {'notFeatures': []}):
+                    {'error': {'message': 'backend failed'}}, {'notFeatures': []},
+                    {'features': [None]}):
             with self.subTest(obj=obj):
                 session = session_for(obj)
                 with self.assertRaises(reconcile.SourceReconciliationError):

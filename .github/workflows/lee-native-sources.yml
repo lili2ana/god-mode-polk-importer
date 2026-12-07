@@ -45,10 +45,13 @@ jobs:
           conn.autocommit=True
           try:
               with conn.cursor() as cur:
-                  cur.execute(pathlib.Path('tests/lee_held_lead_bridge_rollback.sql').read_text())
-                  print(cur.fetchall())
+                  for name in ('lee_held_lead_bridge_rollback.sql','lee_native_tax_status_rollback.sql'):
+                      cur.execute(pathlib.Path('tests',name).read_text())
+                      print(cur.fetchall())
           finally:conn.close()
           PY
+      - name: Prove native imports preserve manual batch ownership with rollback
+        run: python tests/lee_native_batch_ownership_rollback.py
   source:
     needs: verify
     strategy:
@@ -98,7 +101,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install 'requests>=2.32,<3' 'psycopg2-binary>=2.9,<3'
+      - run: pip install 'requests>=2.32,<3' 'psycopg2-binary>=2.9,<3' 'shapely>=2,<3'
       - name: Configure optional staging CA
         run: |
           python - <<'PY'
@@ -115,6 +118,9 @@ jobs:
       - name: Execute held review bridge
         if: needs.verify.result == 'success'
         run: python run_lee_held_lead_bridge.py --write --limit 1000
+      - name: Recheck unresolved identities and quarantined FEMA features read-only
+        if: needs.verify.result == 'success'
+        run: python lee_source_reconciliation.py --output source-reconciliation.json
       - name: Record exact outcome including incomplete source evidence
         if: always()
         run: python run_lee_execution_status.py --output native-execution-after.json
@@ -122,7 +128,9 @@ jobs:
         if: always()
         with:
           name: lee-native-execution-after
-          path: native-execution-after.json
+          path: |
+            native-execution-after.json
+            source-reconciliation.json
           if-no-files-found: error
       - name: Publish aggregate status
         if: always()

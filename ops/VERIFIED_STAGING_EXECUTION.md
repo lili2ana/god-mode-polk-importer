@@ -37,3 +37,30 @@ recomputation, so results from an older snapshot cannot clear a newly held parce
 
 The FEMA-only verification branch runs the same workflow without reimporting
 the already completed wetlands layer. The main schedule still runs both layers.
+
+
+## Native official source execution
+
+The daily native-source workflow downloads the official LeePA monthly archive and
+latest linked current/prior final annual roll. Current owner/site fields and the
+explicit-year just value must reconcile exactly. Source export dates, both archive
+hashes, documented row counts and HTTP publication metadata are retained. This is
+appraiser-source verification, never deed vesting, authority or market value.
+
+The tax job uses official public GovHub report controls for the prior-year
+Delinquent Real Property report, Unpaid balance, any certificate/deed status. It
+requires the native layout and CSV count to match the visible result count. A
+human-verification screen stops the job; no challenge bypass or email export is
+used. Native UNPAID labels remain UNPAID. Certificate redemption and deed status
+are retained; active distress requires separate reconciliation. Missing targets
+receive UNKNOWN, never PAID. Raw files remain temporary and are not CI artifacts.
+
+The held-lead bridge reads live evidence in a repeatable-read transaction. It
+creates only evidence_review_hold / held rows. Expiry revokes managed rows;
+operator edits and existing leads are preserved. Synthetic positive, duplicate,
+expiry, override and batch-progress checks run in staging and roll back.
+
+Run manifests and aggregate outcomes are stored as Actions artifacts. The daily
+source workflow runs at 08:37 UTC. Existing weekly spatial execution remains
+enabled; source defects remain visible as incomplete evidence. Production and
+seller outreach remain outside this staging execution.

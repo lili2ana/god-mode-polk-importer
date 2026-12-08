@@ -20,6 +20,7 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import sys
@@ -153,6 +154,20 @@ def _checked(poly):
     return poly
 
 
+def source_quarantine(poly):
+    """Bound invalid source geometry conservatively; never repair its rings."""
+    if poly is None or poly.is_empty or poly.geom_type not in {'Polygon','MultiPolygon'}:
+        raise NFHLInputError('Missing or non-polygon FEMA source cannot be bounded safely')
+    west,south,east,north = poly.bounds
+    if not all(math.isfinite(v) for v in poly.bounds) or not (
+            -83 < west < east < -80 and 25 < south < north < 28):
+        raise NFHLInputError('FEMA source outside expected southwest Florida area')
+    if poly.is_valid:
+        return None
+    from shapely.validation import explain_validity
+    return (hashlib.sha256(poly.wkb).hexdigest(), explain_validity(poly), poly.envelope.wkt)
+
+
 def interpret_local_intersections(parcel, intersections, coverage_required=99.5):
     """Inputs are geometries already projected into a local equal-units metric CRS.
     Partial high-risk coverage can be recorded as REVIEW_REQUIRED; partial low-risk
@@ -236,7 +251,7 @@ def read_fema_layer(path, bbox_4326):
     return gdf.to_crs('EPSG:4326'),fields
 
 
-def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns):
+def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns, refresh=False):
     if not download_url_allowed(source_url) or product_id != FEMA_PRODUCT:
         raise NFHLInputError('Not the official FEMA Lee County MSC product')
     from psycopg2.extras import execute_values
@@ -248,11 +263,17 @@ def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns):
           SET source_url=EXCLUDED.source_url
           RETURNING dataset_id,load_status''',(product_id,source_url,archive_sha256))
         dataset_id,status=cur.fetchone()
-        if status=='VALIDATED':
+        if status=='VALIDATED' and not refresh:
             conn.rollback();return dataset_id,0
+        cur.execute('''DELETE FROM god_mode_ops.lee_parcel_fema_intersections f
+          WHERE local_dataset_id=%s OR (%s AND EXISTS (
+            SELECT 1 FROM god_mode_ops.lee_parcel_geometry_postgis p WHERE p.parcel_id=f.parcel_id))''',
+          (dataset_id,refresh))
+        cur.execute('DELETE FROM god_mode_ops.fema_nfhl_hazard_polygons WHERE dataset_id=%s',(dataset_id,))
+        cur.execute('DELETE FROM god_mode_ops.fema_nfhl_source_quarantine WHERE dataset_id=%s',(dataset_id,))
         required={name:columns[name] for name in ('FLD_ZONE','FLD_AR_ID','SFHA_TF')}
         fld_subtype=columns.get('ZONE_SUBTY')
-        rows=[];seen=set()
+        rows=[];quarantined=[];seen=set()
         for _,record in frame.iterrows():
             fid=str(record[required['FLD_AR_ID']]).strip()
             zone=str(record[required['FLD_ZONE']]).strip().upper()
@@ -261,6 +282,10 @@ def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns):
             if not fid or fid.lower() in {'nan','none'} or fid in seen:
                 raise NFHLInputError('Missing/duplicate FEMA source FLD_AR_ID')
             seen.add(fid)
+            quarantine=source_quarantine(record.geometry)
+            if quarantine:
+                quarantined.append((dataset_id,fid,*quarantine))
+                continue
             poly=_checked(record.geometry)
             minx,miny,maxx,maxy=poly.bounds
             if not(-83<minx<maxx<-80 and 25<miny<maxy<28):
@@ -270,13 +295,19 @@ def load_dataset(conn, source_url, product_id, archive_sha256, frame, columns):
                 raise NFHLInputError('Too many candidate flood hazard features in single staging load')
             rows.append((dataset_id,fid,zone,subtype,sfha,poly.wkt))
         if not rows:raise NFHLInputError('No validated FEMA hazard polygons after spatial cropping')
+        if quarantined:
+            execute_values(cur,'''INSERT INTO god_mode_ops.fema_nfhl_source_quarantine
+              (dataset_id,source_fld_ar_id,source_geometry_sha256,invalid_reason,envelope)
+              VALUES %s''',quarantined,
+              template="(%s,%s,%s,%s,extensions.ST_GeomFromText(%s,4326))")
         for pos in range(0,len(rows),250):
             execute_values(cur,'''INSERT INTO god_mode_ops.fema_nfhl_hazard_polygons
                 (dataset_id,source_fld_ar_id,fld_zone,zone_subty,sfha_tf,geom)
                 VALUES %s''',rows[pos:pos+250],template="(%s,%s,%s,%s,%s,extensions.ST_Multi(extensions.ST_GeomFromText(%s,4326)))")
         cur.execute('''UPDATE god_mode_ops.fema_nfhl_static_datasets
-            SET load_status='VALIDATED',feature_count=%s WHERE dataset_id=%s''',(len(rows),dataset_id))
+            SET load_status='VALIDATED',retrieved_at=now(),feature_count=%s WHERE dataset_id=%s''',(len(rows),dataset_id))
     conn.commit()
+    print('FEMA source features quarantined without repair:',len(quarantined))
     return dataset_id,len(rows)
 
 
@@ -286,8 +317,10 @@ def run_local_intersection(conn, dataset_id, limit=25, after='', return_cursor=F
         cur.execute('''SELECT parcel_id,extensions.ST_AsBinary(geom)
           FROM god_mode_ops.lee_parcel_geometry_postgis p
           WHERE p.parcel_id > %s AND NOT EXISTS (SELECT 1 FROM god_mode_ops.lee_parcel_fema_intersections e
-                            WHERE e.parcel_id=p.parcel_id)
-          ORDER BY parcel_id LIMIT %s''',(after,limit))
+                            WHERE e.parcel_id=p.parcel_id AND e.local_dataset_id=%s)
+          AND NOT EXISTS (SELECT 1 FROM god_mode_ops.fema_nfhl_source_quarantine q
+            WHERE q.dataset_id=%s AND extensions.ST_Intersects(p.geom,q.envelope))
+          ORDER BY parcel_id LIMIT %s''',(after,dataset_id,dataset_id,limit))
         candidates=cur.fetchall()
         cur.execute("SELECT source_url,load_status FROM god_mode_ops.fema_nfhl_static_datasets WHERE dataset_id=%s",(dataset_id,))
         meta=cur.fetchone()
@@ -317,7 +350,13 @@ def run_local_intersection(conn, dataset_id, limit=25, after='', return_cursor=F
               (parcel_id,fema_flood_zone,fema_flood_category,sfha_overlap_pct,
                mixed_zones,review_status,overlap_breakdown,source_feature_count,
                source_url,local_dataset_id,fema_coverage_pct)
-              VALUES %s ON CONFLICT(parcel_id) DO NOTHING''',rows)
+              VALUES %s ON CONFLICT(parcel_id) DO UPDATE SET
+              fema_flood_zone=EXCLUDED.fema_flood_zone,fema_flood_category=EXCLUDED.fema_flood_category,
+              sfha_overlap_pct=EXCLUDED.sfha_overlap_pct,mixed_zones=EXCLUDED.mixed_zones,
+              review_status=EXCLUDED.review_status,overlap_breakdown=EXCLUDED.overlap_breakdown,
+              source_feature_count=EXCLUDED.source_feature_count,source_url=EXCLUDED.source_url,
+              local_dataset_id=EXCLUDED.local_dataset_id,fema_coverage_pct=EXCLUDED.fema_coverage_pct,
+              source_checked_at=now()''',rows)
             cur.execute('''UPDATE god_mode_ops.lee_parcel_api_jobs
               SET job_status='PARTIAL_LOCAL_FEMA_EVIDENCE_VERIFIED',
                   parcels_processed=(SELECT COUNT(*) FROM god_mode_ops.lee_parcel_fema_intersections),
@@ -336,6 +375,7 @@ def main(argv=None):
     p.add_argument('--write',action='store_true',help='Allow writing to staging only')
     p.add_argument('--intersect-only',action='store_true',help='Use an already VALIDATED local FEMA dataset')
     p.add_argument('--intersect-limit',type=int,default=25)
+    p.add_argument('--refresh-source',action='store_true',help='Rebuild the current official archive subset and its evidence')
     p.add_argument('--scan-all',action='store_true',help='Advance through all cached parcels in bounded batches')
     args=p.parse_args(argv)
     if not 1<=args.intersect_limit<=500:
@@ -372,7 +412,7 @@ def main(argv=None):
                 if not args.write:
                     print('DRY RUN ONLY: No database writes or parcel classification.')
                     return 0
-                dataset_id,loaded=load_dataset(conn,FEMA_SOURCE_URL,FEMA_PRODUCT,digest,frame,cols)
+                dataset_id,loaded=load_dataset(conn,FEMA_SOURCE_URL,FEMA_PRODUCT,digest,frame,cols,refresh=args.refresh_source)
                 print('Verified official static NFHL hazard polygons saved:',loaded)
         if not args.write:
             print('DRY RUN ONLY: No local intersections persisted.')
@@ -385,8 +425,15 @@ def main(argv=None):
             if not args.scan_all or a < args.intersect_limit:
                 break
         print(f'Local PostGIS ST_Intersects attempted={attempted}, verified={saved}, incomplete_coverage={unverified}')
+        with conn.cursor() as cur:
+            cur.execute('''SELECT count(*) FROM god_mode_ops.lee_parcel_geometry_postgis p
+              WHERE NOT EXISTS(SELECT 1 FROM god_mode_ops.lee_parcel_fema_intersections f
+                WHERE f.parcel_id=p.parcel_id AND f.local_dataset_id=%s)''',(dataset_id,))
+            missing=cur.fetchone()[0]
+        conn.rollback()
+        print('Parcels still missing current FEMA evidence (including source quarantine):',missing)
         print('No ownership, wetlands, recorded access, delinquency, qualification or outreach changes.')
-        return 0 if unverified==0 else 1
+        return 0 if unverified==0 and missing==0 else 1
     finally:
         conn.close()
 

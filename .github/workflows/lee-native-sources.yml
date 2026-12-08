@@ -1,0 +1,150 @@
+name: Lee official native sources and held execution
+on:
+  push:
+    branches: [codex/lee-native-source-execution]
+  workflow_dispatch:
+  schedule:
+    - cron: '37 8 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: lee-staging-source-verified-spatial
+  cancel-in-progress: false
+env:
+  STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+  SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-test.txt
+      - run: python -m unittest discover -s tests -p 'test_lee*.py' -v
+      - name: Configure optional staging CA
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Verify deployed write guards
+        run: python run_lee_write_guard_check.py
+      - name: Prove held-lead lifecycle and preserve operator changes with rollback
+        run: |
+          python - <<'PY'
+          import pathlib
+          from run_lee_nwi_local_postgis import open_staging_connection,read_database_dsn
+          conn=open_staging_connection(read_database_dsn())
+          conn.autocommit=True
+          try:
+              with conn.cursor() as cur:
+                  for name in ('lee_held_lead_bridge_rollback.sql','lee_native_tax_status_rollback.sql'):
+                      cur.execute(pathlib.Path('tests',name).read_text())
+                      print(cur.fetchall())
+          finally:conn.close()
+          PY
+      - name: Prove native imports preserve manual batch ownership with rollback
+        run: python tests/lee_native_batch_ownership_rollback.py
+  source:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [appraiser, tax]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-test.txt
+      - name: Install public report browser
+        if: matrix.source == 'tax'
+        run: |
+          pip install 'playwright==1.65.3'
+          python -m playwright install --with-deps chromium
+      - name: Configure optional staging CA
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Download, reconcile and persist current official source
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: python -u run_lee_native_sources.py --source "$SOURCE" --write --download-dir "$RUNNER_TEMP/lee-$SOURCE" --output "source-$SOURCE.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lee-native-${{ matrix.source }}-manifest
+          path: source-${{ matrix.source }}.json
+          if-no-files-found: warn
+  report:
+    needs: [verify, source]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'requests>=2.32,<3' 'psycopg2-binary>=2.9,<3' 'shapely>=2,<3'
+      - name: Configure optional staging CA
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Refresh evidence screening
+        if: needs.verify.result == 'success'
+        run: python run_lee_master_screening.py --write
+      - name: Execute held review bridge
+        if: needs.verify.result == 'success'
+        run: python run_lee_held_lead_bridge.py --write --limit 1000
+      - name: Recheck unresolved identities and quarantined FEMA features read-only
+        if: needs.verify.result == 'success'
+        run: python lee_source_reconciliation.py --output source-reconciliation.json
+      - name: Record exact outcome including incomplete source evidence
+        if: always()
+        run: python run_lee_execution_status.py --output native-execution-after.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lee-native-execution-after
+          path: |
+            native-execution-after.json
+            source-reconciliation.json
+          if-no-files-found: error
+      - name: Publish aggregate status
+        if: always()
+        env:
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          SOURCE_RESULT: ${{ needs.source.result }}
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          p=pathlib.Path('native-execution-after.json')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('# Lee native source execution\n\n')
+              f.write('Verification: '+os.environ['VERIFY_RESULT']+'\n\n')
+              f.write('Official source jobs: '+os.environ['SOURCE_RESULT']+'\n\n')
+              f.write('Seller outreach remains held. Native UNPAID labels are not active-distress approval.\n\n')
+              if p.exists():f.write('```json\n'+p.read_text()+'\n```\n')
+          PY

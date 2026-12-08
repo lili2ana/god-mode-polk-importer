@@ -1,0 +1,131 @@
+name: Lee verified staging execution
+on:
+  push:
+    branches: [codex/verified-staging-execution, codex/fema-source-quarantine]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 8 * * 0'
+permissions:
+  contents: read
+concurrency:
+  group: lee-staging-source-verified-spatial
+  cancel-in-progress: false
+env:
+  STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+  SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-test.txt
+      - name: Verify source, pagination, guard, and execution-report behavior
+        run: python -m unittest discover -s tests -p 'test_lee*.py' -v
+      - name: Configure optional staging CA
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Prove all five deployed write guards with rollback
+        run: python run_lee_write_guard_check.py
+      - name: Record exact counts before ingestion
+        run: python run_lee_execution_status.py --output execution-before.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lee-execution-before
+          path: execution-before.json
+  spatial:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        layer: ${{ github.ref == 'refs/heads/codex/fema-source-quarantine' && fromJSON('["fema"]') || fromJSON('["fema","nwi"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-test.txt
+      - name: Configure optional staging CA
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Download current official archive and compute source-backed evidence
+        env:
+          LAYER: ${{ matrix.layer }}
+        run: |
+          if [ "$LAYER" = fema ]; then
+            python -u run_lee_fema_static_postgis.py --write --refresh-source --scan-all --intersect-limit 500 --download-dir "$RUNNER_TEMP/fema"
+          else
+            python -u run_lee_nwi_local_postgis.py --write --refresh-source --limit 2710 --download-dir "$RUNNER_TEMP/nwi"
+          fi
+  report:
+    needs: [verify, spatial]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'requests>=2.32,<3' 'psycopg2-binary>=2.9,<3'
+      - name: Configure optional staging CA
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Refresh held screening after verified guard test
+        if: needs.verify.result == 'success'
+        run: python run_lee_master_screening.py --write
+      - name: Record exact execution results even when a source fails
+        if: always()
+        run: python run_lee_execution_status.py --output execution-after.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lee-execution-after
+          path: execution-after.json
+          if-no-files-found: error
+      - name: Publish aggregate execution summary
+        if: always()
+        env:
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          SPATIAL_RESULT: ${{ needs.spatial.result }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path('execution-after.json')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('# Lee staging execution\n\n')
+              f.write('Guard/test job: '+os.environ['VERIFY_RESULT']+'\n\n')
+              f.write('Spatial jobs: '+os.environ['SPATIAL_RESULT']+'\n\n')
+              if p.exists():
+                  d=json.loads(p.read_text())
+                  f.write('Evidence status: **'+d['spatial_execution']+'**\n\n')
+                  f.write('```json\n'+json.dumps(d,indent=2)+'\n```\n')
+              else:
+                  f.write('BLOCKED: database execution counts unavailable.\n')
+          PY

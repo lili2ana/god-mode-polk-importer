@@ -47,11 +47,24 @@ explicit-year just value must reconcile exactly. Source export dates, both archi
 hashes, documented row counts and HTTP publication metadata are retained. This is
 appraiser-source verification, never deed vesting, authority or market value.
 
-The tax job uses official public GovHub report controls for the prior-year
+The ordinary-browser ingestion task uses official public GovHub report controls for the prior-year
 Delinquent Real Property report, Unpaid balance, any certificate/deed status. It
 requires the native layout and CSV count to match the visible result count. A
 human-verification screen stops the job; no challenge bypass or email export is
-used. Native UNPAID labels remain UNPAID. Certificate redemption and deed status
+used. Hosted headless runners encounter a human-verification screen. The recurring
+Codex browser task performs the export through the ordinary app browser, then uses
+prepare_lee_browser_tax_import.py to generate a bounded private-staging plan.
+Numbered source/chunk statements preserve the raw file hash and current target
+scope; the final verification, screening and held bridge commit atomically.
+Existing source history and operator records are preserved. The current CSV must
+be from the same UTC day and less than one hour old before ingestion.
+
+GitHub's tax job runs check_lee_browser_tax_receipt.py read-only. It requires a
+matching ordinary-browser receipt less than 26 hours old, exact current-year
+coverage for all current Lee targets, matching source/filter/count/hash evidence,
+and zero unauthorized distress claims or parcel identity mismatches. It fails
+when ingestion is absent, stale or incomplete. It does not relabel an old export
+as new or conceal a blocked source. Native UNPAID labels remain UNPAID. Certificate redemption and deed status
 are retained; active distress requires separate reconciliation. Missing targets
 receive UNKNOWN, never PAID. Raw files remain temporary and are not CI artifacts.
 
@@ -61,6 +74,9 @@ operator edits and existing leads are preserved. Synthetic positive, duplicate,
 expiry, override and batch-progress checks run in staging and roll back.
 
 Run manifests and aggregate outcomes are stored as Actions artifacts. The daily
-source workflow runs at 08:37 UTC. Existing weekly spatial execution remains
+source workflow runs at 08:37 UTC and on relevant main-branch deployments. The
+recurring browser ingestion runs in the connected Codex app environment; the app
+and its browser/connector access must remain available. Its cadence is managed by
+the app automation tool. Existing weekly spatial execution remains
 enabled; source defects remain visible as incomplete evidence. Production and
 seller outreach remain outside this staging execution.

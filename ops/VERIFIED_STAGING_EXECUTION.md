@@ -80,3 +80,24 @@ and its browser/connector access must remain available. Its cadence is managed b
 the app automation tool. Existing weekly spatial execution remains
 enabled; source defects remain visible as incomplete evidence. Production and
 seller outreach remain outside this staging execution.
+
+## Existing geometry freshness
+
+The older missing-geometry queue does not revisit its successful records. Weekly
+execution now separately verifies up to 1,000 existing source polygons when their
+proof is at least 45 days old. Source requests are bounded and oldest attempts run
+first; a one-day retry cooldown prevents failed records from starving the batch.
+
+An exact current STRAP and valid topologically equal official polygon renew a
+private source-verification proof linked to the original geometry version. The
+stored polygon, its version timestamp and FEMA/NWI lineage remain unchanged.
+Changed geometry and genuine current-source no-matches remain review holds. A
+later transport failure records an error while retaining that adverse state.
+Version mismatches never renew evidence. Master screening and the held-lead view
+both enforce those holds; successful current-source verification can clear them.
+
+The refresh executes before weekly overlay recomputation. A small branch pilot
+checks ten real source geometries without redownloading the statewide overlays;
+it is explicitly separate from the normal weekly archive run. Live rollback
+fixtures verify aged-but-unchanged geometry, adverse/error transitions, cache
+preservation and recovery without leaving synthetic records or releasing leads.

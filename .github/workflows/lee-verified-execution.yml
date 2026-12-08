@@ -1,7 +1,7 @@
 name: Lee verified staging execution
 on:
   push:
-    branches: [codex/verified-staging-execution, codex/fema-source-quarantine]
+    branches: [codex/verified-staging-execution, codex/fema-source-quarantine, codex/geometry-source-freshness]
   workflow_dispatch:
   schedule:
     - cron: '17 8 * * 0'
@@ -37,14 +37,61 @@ jobs:
           PY
       - name: Prove all five deployed write guards with rollback
         run: python run_lee_write_guard_check.py
+      - name: Prove geometry changes, failed lookups and freshness leases with rollback
+        run: |
+          python - <<'PY'
+          import pathlib
+          from run_lee_nwi_local_postgis import open_staging_connection,read_database_dsn
+          conn=open_staging_connection(read_database_dsn())
+          conn.autocommit=True
+          try:
+              with conn.cursor() as cur:
+                  for name in ('lee_master_geometry_source_guard_rollback.sql','lee_geometry_refresh_lease_rollback.sql'):
+                      cur.execute(pathlib.Path('tests',name).read_text())
+                      print(cur.fetchall())
+          finally:conn.close()
+          PY
+          python tests/lee_geometry_refresh_state_rollback.py
       - name: Record exact counts before ingestion
         run: python run_lee_execution_status.py --output execution-before.json
       - uses: actions/upload-artifact@v4
         with:
           name: lee-execution-before
           path: execution-before.json
-  spatial:
+  geometry_refresh:
     needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-test.txt
+      - name: Configure optional staging CA
+        run: |
+          python - <<'PY'
+          import os,pathlib
+          cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
+          if cert:
+              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              p.write_text(cert+'\n')
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+          PY
+      - name: Reverify unchanged official geometry while preserving overlay versions
+        env:
+          LIMIT: ${{ github.ref == 'refs/heads/codex/geometry-source-freshness' && '10' || '1000' }}
+          STALE_DAYS: ${{ github.ref == 'refs/heads/codex/geometry-source-freshness' && '0' || '45' }}
+        run: python run_lee_geometry_source_refresh.py --write --limit "$LIMIT" --stale-days "$STALE_DAYS" --output geometry-source-refresh.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lee-geometry-source-refresh
+          path: geometry-source-refresh.json
+          if-no-files-found: error
+  spatial:
+    needs: [verify, geometry_refresh]
+    if: ${{ always() && needs.verify.result == 'success' && github.ref != 'refs/heads/codex/geometry-source-freshness' }}
     strategy:
       fail-fast: false
       matrix:
@@ -77,7 +124,7 @@ jobs:
             python -u run_lee_nwi_local_postgis.py --write --refresh-source --limit 2710 --download-dir "$RUNNER_TEMP/nwi"
           fi
   report:
-    needs: [verify, spatial]
+    needs: [verify, geometry_refresh, spatial]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -100,6 +147,9 @@ jobs:
       - name: Refresh held screening after verified guard test
         if: needs.verify.result == 'success'
         run: python run_lee_master_screening.py --write
+      - name: Apply current source holds to managed review leads
+        if: needs.verify.result == 'success'
+        run: python run_lee_held_lead_bridge.py --write --limit 1000
       - name: Record exact execution results even when a source fails
         if: always()
         run: python run_lee_execution_status.py --output execution-after.json
@@ -113,6 +163,7 @@ jobs:
         if: always()
         env:
           VERIFY_RESULT: ${{ needs.verify.result }}
+          GEOMETRY_RESULT: ${{ needs.geometry_refresh.result }}
           SPATIAL_RESULT: ${{ needs.spatial.result }}
         run: |
           python - <<'PY'
@@ -121,6 +172,7 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
               f.write('# Lee staging execution\n\n')
               f.write('Guard/test job: '+os.environ['VERIFY_RESULT']+'\n\n')
+              f.write('Geometry source refresh: '+os.environ['GEOMETRY_RESULT']+'\n\n')
               f.write('Spatial jobs: '+os.environ['SPATIAL_RESULT']+'\n\n')
               if p.exists():
                   d=json.loads(p.read_text())

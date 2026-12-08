@@ -30,6 +30,9 @@ def export_report(destination: Path, year: int):
             page.goto(PORTAL,wait_until='domcontentloaded',timeout=90000)
             if page.title() in ('Just a moment...','Attention Required! | Cloudflare'):
                 raise PublicReportChallengeError('Official portal requires human verification')
+            notice=page.get_by_role('button',name='Close Public notifications',exact=True)
+            if notice.is_visible():
+                notice.click()
             frame_element = page.locator('iframe[title="Main Content"]')
             frame_element.wait_for()
             src = urlsplit(frame_element.get_attribute('src') or '')
@@ -47,20 +50,20 @@ def export_report(destination: Path, year: int):
             frame.get_by_role('combobox',name='Balance Status',exact=True).select_option(label='Unpaid')
             frame.get_by_role('combobox',name='Cert Status',exact=True).select_option(label='-- Any --')
             frame.get_by_role('combobox',name='Deed Status',exact=True).select_option(label='-- Any --')
-            frame.get_by_role('button',name='Search',exact=True).click()
+            frame.get_by_role('button',name='Search',exact=True).press('Enter')
             # Only the visible result count is used; export and CSV must agree.
             frame.get_by_text('Click Search to run the report.',exact=True).wait_for(state='hidden',timeout=90000)
-            count_text = frame.get_by_text(re.compile(r'\b[\d,]+ (?:records|rows)\b',re.I)).first
+            count_text = frame.get_by_text(re.compile(r'^\s*[\d,]+ search results found\.\s*$')).first
             count_text.wait_for(timeout=90000)
-            match = re.search(r'([\d,]+)\s+(?:records|rows)\b',count_text.inner_text(),re.I)
+            match = re.search(r'([\d,]+)\s+search results found\.',count_text.inner_text())
             if not match:
                 raise ValueError('Visible report count unavailable')
             expected = int(match[1].replace(',',''))
-            frame.get_by_role('link',name=re.compile('Text/CSV',re.I)).click()
+            frame.get_by_role('button',name='Download (Text/CSV format).',exact=True).press('Enter')
             download_button = frame.locator('#download-report')
             download_button.wait_for()
             with page.expect_download(timeout=90000) as event:
-                download_button.click()
+                download_button.press('Enter')
             download = event.value
             if download.failure():
                 raise ValueError('Official report download failed')

@@ -74,6 +74,15 @@ records still require reconciliation before any separate approval decision.
 Public Clerk access conditions or an actual browser challenge may require user
 action. Do not bypass them, buy bulk access, contact a provider, or invent proof.
 
+Existing local attachments use `prepare_lee_local_record_intake.py` and the
+distinct `local_clerk_attachment` source kind. Windows download metadata is an
+unverified source claim; signed query parameters are removed. Local inspection
+time is never presented as a fresh official download. Both evidence and receipt
+must retain LOCAL_ATTACHMENT_UNVERIFIED and observed_official_download=false.
+This route also requires an exact current target and cannot add a parcel to the
+automated batch. The local PB 15 PG 100 file belongs to an older Floyd Avenue
+case outside the current target registry; its review remains a separate artifact.
+
 ## Verification
 
 The daily native-source workflow runs the parser/receipt tests and both deployed

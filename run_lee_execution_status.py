@@ -15,6 +15,7 @@ RELATIONS = (
     'lee_verified_title_access', 'lee_master_screening',
     'lee_tax_report_import_batches', 'lee_appraiser_import_batches', 'lee_held_lead_bridge',
     'lee_geometry_source_refresh',
+    'lee_distress_candidates', 'lee_recorded_document_intake',
 )
 
 

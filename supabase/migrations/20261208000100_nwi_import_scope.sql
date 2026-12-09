@@ -74,6 +74,7 @@ SELECT
     AND nd.feature_count>0 AND nd.validated_at IS NOT NULL
     AND nd.archive_sha256 ~ '^[a-f0-9]{64}$'
     AND n.source_url=nd.source_url
+    AND (n.nwi_wetland_pct > 0 OR (n.review_status='EVIDENCE_CAPTURED' AND n.nwi_mapped_coverage_pct>0))
   ) AS nwi_verified,
   tax.tax_year AS verified_tax_year,tax.reported_status AS tax_reported_status,
   tax.amount_due AS tax_amount_due,tax.source_url AS tax_source_url,

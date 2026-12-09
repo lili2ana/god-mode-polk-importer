@@ -47,7 +47,8 @@ jobs:
           try:
               with conn.cursor() as cur:
                   for name in ('lee_master_geometry_source_guard_rollback.sql','lee_geometry_refresh_lease_rollback.sql',
-                               'lee_qualification_intake_rollback.sql','lee_qualification_review_queue_rollback.sql'):
+                               'lee_qualification_intake_rollback.sql','lee_qualification_review_queue_rollback.sql',
+                               'lee_local_clerk_attachment_rollback.sql'):
                       cur.execute(pathlib.Path('tests',name).read_text())
                       print(cur.fetchall())
           finally:conn.close()

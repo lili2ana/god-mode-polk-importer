@@ -12,6 +12,7 @@ on:
       - 'lee_tax_distress_candidates.py'
       - 'prepare_lee_distress_intake.py'
       - 'prepare_lee_qualification_intake.py'
+      - 'prepare_lee_local_record_intake.py'
       - 'check_lee_qualification_intake_receipt.py'
       - 'tests/*lee*qualification*'
       - 'tests/*lee*distress*'
@@ -64,7 +65,8 @@ jobs:
           try:
               with conn.cursor() as cur:
                   for name in ('lee_held_lead_bridge_rollback.sql','lee_native_tax_status_rollback.sql',
-                               'lee_qualification_intake_rollback.sql','lee_qualification_review_queue_rollback.sql'):
+                               'lee_qualification_intake_rollback.sql','lee_qualification_review_queue_rollback.sql',
+                               'lee_local_clerk_attachment_rollback.sql'):
                       cur.execute(pathlib.Path('tests',name).read_text())
                       print(cur.fetchall())
           finally:conn.close()

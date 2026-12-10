@@ -1,7 +1,7 @@
 name: Lee official native sources and held execution
 on:
   push:
-    branches: [main, codex/browser-tax-ingestion, codex/qualification-intake, codex/recorded-document-ingestion]
+    branches: [main, codex/browser-tax-ingestion, codex/qualification-intake, codex/recorded-document-ingestion, codex/tax-source-recovery]
     paths:
       - '.github/workflows/lee-native-sources.yml'
       - 'check_lee_browser_tax_receipt.py'
@@ -9,6 +9,8 @@ on:
       - 'run_lee_native_sources.py'
       - 'lee_appraiser_native.py'
       - 'lee_tax_native.py'
+      - 'lee_source_reconciliation.py'
+      - 'tests/test_lee_source_reconciliation.py'
       - 'lee_tax_distress_candidates.py'
       - 'prepare_lee_distress_intake.py'
       - 'prepare_lee_qualification_intake.py'

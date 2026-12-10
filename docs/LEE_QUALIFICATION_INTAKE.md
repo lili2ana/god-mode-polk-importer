@@ -20,6 +20,12 @@ snapshot from staging, including missing owner rows. Prepare the plan with:
 python prepare_lee_distress_intake.py --csv <original.csv> --visible-count <count> --tax-year 2024 --observed-at <download-UTC-time> --owner-snapshot-json <snapshot.json> --output-dir <new-private-directory> --observed-official-ui
 ```
 
+The current owner snapshot can also be passed as an in-memory JSON envelope to
+the preparer or piped into the CLI with `--owner-snapshot-json -`, avoiding an
+extra bulk owner file. Standard input is bounded to 25 MB and rejects duplicate
+keys and non-object envelopes. The staging project, Lee County, aware capture
+time within 60 minutes and exact current target-scope checks remain mandatory.
+
 The current portfolio's historical claim year is 2024. Preserve that source
 lineage when adding later years. The report is Delinquent Real Property, with
 certificate and deed filters Any and balance Unpaid. Source count, selected year,
@@ -112,6 +118,41 @@ must retain LOCAL_ATTACHMENT_UNVERIFIED and observed_official_download=false.
 This route also requires an exact current target and cannot add a parcel to the
 automated batch. The local PB 15 PG 100 file belongs to an older Floyd Avenue
 case outside the current target registry; its review remains a separate artifact.
+
+## County GIS source comparison
+
+On December 10, 2026 the legacy county ParcelAddress and Data Explorer MapServer
+routes returned HTTP 500 HTML responses for layer metadata and empty queries.
+The current [county Data Explorer web map](https://www.arcgis.com/home/item.html?id=6d85256505674998a599e1e68ed4991f)
+publishes its Parcels layer through the
+[official Lee County Parcels service](https://www.arcgis.com/home/item.html?id=a69c335ad6e54fc0872f7ed47208f11e).
+That item identifies LeeCountyFLGIS as publisher, LCPA as data maintainer, and
+nightly synchronization as its update process.
+
+`lee_source_reconciliation.py` validates the official publisher, pinned service
+URL, current web-map layer link, STRAP schema and data-version metadata before
+querying. The report identifies one active county-hosted parcel comparison and
+lists the two previous routes as migration provenance. The independent LCPA
+parcel-fabric comparison remains separate. Source failures retain a failing
+status. HTTP errors also include their response status and effective source path;
+private query strings stay out of reports.
+
+Current absence claims also require the hosted layer's `dataLastEditDate` to be
+within 26 hours. That field records a data edit; it is not an independent nightly
+refresh receipt. A fresh GET or later metadata/schema edit cannot renew old data.
+An older timestamp, including on a quiet day with no changes, remains an explicit
+source failure until recent data or authoritative refresh evidence is available.
+
+The December 10 read-only proof queried all 666 original unresolved IDs through
+nine successful HTTP 200 batches: zero exact single matches, zero ambiguous
+matches and 666 without an exact match. A separate known current target returned
+one exact match as a positive control. The source comparison completed; those 666
+identities remain unresolved. Their registry IDs and holds are preserved, and
+FEMA quarantine receives no changes or clearance from this check.
+
+The native-source workflow also runs on `codex/tax-source-recovery` when the
+reconciliation implementation or its tests change. A branch push verifies that
+change; scheduled source collection requires its own observed execution receipt.
 
 ## Verification
 

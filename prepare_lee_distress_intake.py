@@ -12,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 
 from lee_tax_collector_report_worker import normalize_strap
 from lee_tax_distress_candidates import SOURCE_URL, parse_candidates
@@ -21,6 +22,7 @@ MODE = 'GOVHUB_OLDER_TAX_CERTIFICATE_CANDIDATES_V1'
 MAX_AGE_SECONDS = 3600
 CHUNK_SIZE = 150
 MAX_SQL_BYTES = 950_000
+MAX_OWNER_SNAPSHOT_BYTES = 25_000_000
 FALSE_FLAGS = ('qualifying_distress', 'active_distress_verified',
                'current_account_reconciled', 'current_certificate_status_verified',
                'release_search_complete', 'owner_match_verified')
@@ -46,9 +48,26 @@ def _fresh_file(path, now, label, minimum, maximum):
 
 def read_owner_snapshot(path, now):
     """Every exact snapshot row is a target, including missing owner proof."""
-    path, before, _ = _fresh_file(path, now, 'Current owner/target snapshot', 2, 25_000_000)
-    raw = path.read_bytes()
-    data = json.loads(raw.decode('utf-8-sig'))
+    now = timestamp(now)
+    in_memory = isinstance(path,dict)
+    if in_memory:
+        try:
+            raw = json.dumps(path,sort_keys=True,separators=(',',':'),ensure_ascii=True,
+                             allow_nan=False).encode('utf-8')
+        except (ValueError,TypeError) as exc:
+            raise ValueError('In-memory owner/target snapshot must be finite JSON data') from exc
+        if not 2<=len(raw)<=MAX_OWNER_SNAPSHOT_BYTES:
+            raise ValueError('In-memory owner/target snapshot exceeds its size cap')
+        data = json.loads(raw)
+        if data.get('project_id')!=PROJECT or data.get('county')!='Lee County':
+            raise ValueError('In-memory owner/target snapshot must explicitly identify pinned staging and Lee County')
+        checked = timestamp(data.get('checked_at'))
+        if not 0 <= (now-checked).total_seconds() <= MAX_AGE_SECONDS or checked.date()!=now.date():
+            raise ValueError('In-memory owner/target snapshot must be observed today in UTC within 60 minutes')
+    else:
+        path, before, _ = _fresh_file(path, now, 'Current owner/target snapshot', 2, MAX_OWNER_SNAPSHOT_BYTES)
+        raw = path.read_bytes()
+        data = json.loads(raw.decode('utf-8-sig'))
     if isinstance(data, dict):
         if data.get('project_id', PROJECT) != PROJECT or data.get('county', 'Lee County') != 'Lee County':
             raise ValueError('Owner/target snapshot identifies another project or county')
@@ -66,9 +85,10 @@ def read_owner_snapshot(path, now):
         targets.append(parcel)
     if len(set(targets)) != len(targets) or len({normalize_strap(p) for p in targets}) != len(targets):
         raise ValueError('Current target identities are duplicated or ambiguous')
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or path.read_bytes() != raw:
-        raise ValueError('Current owner/target snapshot changed during validation')
+    if not in_memory:
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or path.read_bytes() != raw:
+            raise ValueError('Current owner/target snapshot changed during validation')
     return sorted(targets), data, hashlib.sha256(raw).hexdigest()
 
 
@@ -245,10 +265,29 @@ def prepare_plan(csv_path, visible_count, tax_year, observed_at, owner_snapshot_
         file_manifest.append(dict(name=name,sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw)))
     manifest = dict(schema_version=1, status='PREPARED_REVIEW_ONLY_PLAN', project_id=PROJECT,
         prepared_at=now.isoformat(), source_receipt=receipt, owner_snapshot_sha256=owner_sha,
+        owner_snapshot_integrity_hash_kind='CANONICAL_JSON_SHA256' if isinstance(owner_snapshot_json,dict) else 'SOURCE_FILE_BYTES_SHA256',
         summary=parsed['summary'], files=file_manifest, max_rows_per_chunk=CHUNK_SIZE,
         qualifying_distress=0, active_distress_verified=0, title_or_access_approved=0, outreach_sent=0)
     (output/'plan_manifest.json').write_text(json.dumps(manifest,indent=2,sort_keys=True)+'\n',encoding='utf-8',newline='\n')
     return manifest
+
+
+def _owner_snapshot_stdin():
+    """Read a bounded JSON envelope; the existing dict path validates its scope."""
+    stream = getattr(sys.stdin,'buffer',sys.stdin)
+    raw = stream.read(MAX_OWNER_SNAPSHOT_BYTES+1)
+    raw = raw.encode('utf-8') if isinstance(raw,str) else raw
+    if not 2<=len(raw)<=MAX_OWNER_SNAPSHOT_BYTES:
+        raise ValueError('Stdin owner/target snapshot is empty or exceeds its size cap')
+    def unique(pairs):
+        result = {}
+        for key,value in pairs:
+            if key in result: raise ValueError('Stdin owner snapshot contains a duplicate JSON field')
+            result[key] = value
+        return result
+    data = json.loads(raw.decode('utf-8-sig'),object_pairs_hook=unique)
+    if not isinstance(data,dict): raise ValueError('Stdin owner snapshot must be a pinned JSON envelope')
+    return data
 
 
 def main(argv=None):
@@ -257,13 +296,15 @@ def main(argv=None):
     parser.add_argument('--visible-count',type=int,required=True)
     parser.add_argument('--tax-year',type=int,required=True)
     parser.add_argument('--observed-at',required=True)
-    parser.add_argument('--owner-snapshot-json',type=Path,required=True)
+    parser.add_argument('--owner-snapshot-json',type=Path,required=True,
+                        help='Fresh snapshot file, or - for a bounded JSON envelope on stdin')
     parser.add_argument('--output-dir',type=Path,required=True)
     parser.add_argument('--project-id',default=PROJECT)
     parser.add_argument('--observed-official-ui',action='store_true')
     args = parser.parse_args(argv)
+    owners = _owner_snapshot_stdin() if args.owner_snapshot_json==Path('-') else args.owner_snapshot_json
     result = prepare_plan(args.csv,args.visible_count,args.tax_year,args.observed_at,
-        args.owner_snapshot_json,args.output_dir,args.observed_official_ui,args.project_id)
+        owners,args.output_dir,args.observed_official_ui,args.project_id)
     print(json.dumps(result,sort_keys=True))
 
 

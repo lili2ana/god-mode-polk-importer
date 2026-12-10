@@ -22,6 +22,8 @@ PROJECT = 'ltwqgkcblvtscgldxvjw'
 MODE = 'LEE_RECORDED_DOCUMENT_REVIEW_V1'
 MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 MAX_REVIEW_BYTES = 1_000_000
+CLERK_IMAGE_PATH = '/LandMarkWeb//Document/GetDocumentImage/'
+CLERK_IMAGE_QUERY = {'documentId', 'index', 'pageNum', 'type', 'time', 'rotate'}
 APPROVAL_FLAGS = ('exact_frontage_verified', 'legal_access_verified',
                   'current_restrictions_checked', 'title_verified', 'owner_match_verified')
 
@@ -33,12 +35,50 @@ def _text(value, limit, label):
     return value
 
 
+def _record_query(parts):
+    try:
+        query = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError as exc:
+        raise ValueError('Invalid clerk record query') from exc
+    names = [key.lower() for key, _ in query]
+    if len(set(names)) != len(names):
+        raise ValueError('Duplicate clerk record query parameters are forbidden')
+    forbidden = {'token', 'access_token', 'authorization', 'auth', 'password',
+                 'session', 'sessionid', 'jsessionid', 'code', 'signature', 'sig',
+                 'credential', 'awsaccesskeyid', 'key-pair-id', 'policy', 'api_key', 'apikey'}
+    compact_forbidden = {name.replace('-', '').replace('_', '') for name in forbidden}
+    if (any(name.replace('-', '').replace('_', '') in compact_forbidden
+            or name.replace('-', '').replace('_', '').endswith('token')
+            or name.startswith(('x-amz-', 'x-goog-')) for name in names)
+            or any(ord(char) < 32 for key, value in query for char in key + value)):
+        raise ValueError('Do not persist authentication, signatures or session URL parameters')
+    return query
+
+
+def _image_url_scope(parts, query):
+    if parts.path != CLERK_IMAGE_PATH or set(dict(query)) != CLERK_IMAGE_QUERY:
+        raise ValueError('Exact observed clerk image route and query are required')
+    fields = dict(query)
+    if (not re.fullmatch(r'[1-9][0-9]*', fields['documentId'])
+            or fields['index'] != '0' or fields['type'] != 'normal' or fields['rotate'] != '0'
+            or not re.fullmatch(r'0|[1-9][0-9]{0,4}', fields['pageNum'])
+            or int(fields['pageNum']) > 10000):
+        raise ValueError('Invalid observed clerk image document or page parameters')
+    if not re.fullmatch(r'[0-9]{1,2}/[0-9]{1,2}/[0-9]{4} [0-9]{1,2}:[0-9]{2}:[0-9]{2} (AM|PM)', fields['time']):
+        raise ValueError('Invalid observed clerk display time')
+    try:
+        datetime.strptime(fields['time'], '%m/%d/%Y %I:%M:%S %p')
+    except ValueError as exc:
+        raise ValueError('Invalid observed clerk display time') from exc
+    return int(fields['documentId']), max(1, int(fields['pageNum']))
+
+
 def validate_record_url(url):
     _text(url, 3000, 'record URL')
     try:
         parts = urlsplit(url)
-        if (parts.scheme != 'https' or parts.hostname != 'or.leeclerk.org'
-                or parts.port not in (None, 443) or parts.username or parts.password or parts.fragment):
+        if (parts.scheme != 'https' or parts.netloc != 'or.leeclerk.org'
+                or not url.startswith('https://or.leeclerk.org/') or parts.fragment):
             raise ValueError('Exact official HTTPS clerk record URL required')
     except (ValueError, TypeError) as exc:
         raise ValueError('Exact official HTTPS clerk record URL required') from exc
@@ -47,12 +87,12 @@ def validate_record_url(url):
             or any(s in ('.', '..') for s in path.split('/'))):
         raise ValueError('Invalid clerk record path')
     segments = [s.lower() for s in path.split('/') if s]
+    query = _record_query(parts)
+    if 'getdocumentimage' in segments:
+        _image_url_scope(parts, query)
+        return url  # Preserve the actual doubled slash and public cache-time text.
     if not segments or any(s in {'home', 'search', 'searchresults', 'login', 'logout', 'account'} for s in segments):
         raise ValueError('Generic navigation/search pages are not record sources')
-    query = parse_qsl(parts.query, keep_blank_values=True)
-    if any(k.lower() in {'token', 'access_token', 'authorization', 'auth', 'password',
-                         'session', 'sessionid', 'jsessionid', 'code'} for k, _ in query):
-        raise ValueError('Do not persist authentication or session URL parameters')
     record_id = any(k.lower() in {'id', 'documentid', 'docid', 'instrumentid', 'recordid'}
                     and bool(v.strip()) for k, v in query)
     record_path = any(s in {'document', 'documents', 'image', 'images', 'record', 'records'} for s in segments)
@@ -190,6 +230,57 @@ def validate_review(review, parcel, reference, source_url, digest, pages):
     return candidates
 
 
+def validate_source_metadata(review, source_url, pages):
+    """Bind selected source pages without treating one saved image as a full record."""
+    metadata = {}
+    scope_keys = {'source_document_id', 'source_document_total_pages', 'source_page_numbers'}
+    present = scope_keys.intersection(review)
+    parts = urlsplit(source_url)
+    image_scope = (_image_url_scope(parts, _record_query(parts))
+                   if parts.path == CLERK_IMAGE_PATH else None)
+    if present or image_scope:
+        if present != scope_keys:
+            raise ValueError('Complete original source-document page scope is required')
+        document_id = review['source_document_id']
+        if isinstance(document_id, bool) or not isinstance(document_id, (str, int)) or not re.fullmatch(r'[1-9][0-9]*', str(document_id)):
+            raise ValueError('Invalid source document ID')
+        total = review['source_document_total_pages']
+        numbers = review['source_page_numbers']
+        if (isinstance(total, bool) or not isinstance(total, int) or not 1 <= total <= 10000
+                or not isinstance(numbers, list) or len(numbers) != pages
+                or any(isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= total for page in numbers)
+                or len(set(numbers)) != len(numbers)):
+            raise ValueError('Captured source-page scope disagrees with original document pages')
+        if image_scope and (int(document_id) != image_scope[0] or pages != 1 or numbers != [image_scope[1]]):
+            raise ValueError('Source document ID or page does not match the observed image URL')
+        metadata.update(source_document_id=document_id, source_document_total_pages=total,
+                        source_page_numbers=numbers)
+    for key, limit in (('clerk_instrument_number', 300), ('candidate_extraction_method', 300),
+                       ('clerk_document_type', 100)):
+        if key in review:
+            value = _text(review[key], limit, key)
+            if value != value.strip() or any(ord(char) < 32 for char in value):
+                raise ValueError('Invalid ' + key)
+            metadata[key] = value
+    lookup_hash = 'lookup_monthly_references_sha256'
+    if lookup_hash in review:
+        value = review[lookup_hash]
+        if not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{64}', value):
+            raise ValueError('Invalid ' + lookup_hash)
+        metadata[lookup_hash] = value
+    for key in ('record_date', 'index_verified_through'):
+        if key in review:
+            value = review[key]
+            if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+                raise ValueError('Invalid ' + key)
+            try:
+                datetime.strptime(value, '%Y-%m-%d')
+            except ValueError as exc:
+                raise ValueError('Invalid ' + key) from exc
+            metadata[key] = value
+    return metadata
+
+
 def _json_sql(value):
     return sql_literal(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True)) + '::jsonb'
 
@@ -227,6 +318,7 @@ def prepare_plan(document_path, review_json, source_url, captured_at, instrument
     review_raw = review_path.read_bytes()
     review = json.loads(review_raw.decode('utf-8-sig'), object_pairs_hook=_unique_object)
     candidates = validate_review(review, parcel_id, instrument_reference, source_url, digest, pages)
+    source_metadata = validate_source_metadata(review, source_url, pages)
     after = document.stat()
     if ((before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
             or hashlib.sha256(document.read_bytes()).hexdigest() != digest):
@@ -239,6 +331,7 @@ def prepare_plan(document_path, review_json, source_url, captured_at, instrument
                    extracted_review_sha256=hashlib.sha256(review_raw).hexdigest(),
                    title_verified=False, legal_access_verified=False, exact_frontage_verified=False,
                    owner_match_verified=False)
+    receipt.update(source_metadata)
     evidence = dict(schema_version=1, extraction_status=review['extraction_status'],
                     page_count=pages, parcel_id_found_in_text=review['parcel_id_found_in_text'],
                     reference_found_in_text=review['reference_found_in_text'],
@@ -246,6 +339,7 @@ def prepare_plan(document_path, review_json, source_url, captured_at, instrument
                     title_verified=False, legal_access_verified=False,
                     exact_frontage_verified=False, owner_match_verified=False,
                     current_restrictions_checked=False)
+    evidence.update(source_metadata)
     sql = ("-- Execute only through Supabase project " + PROJECT + ".\n"
            "-- The session setting and database name do not independently prove remote project identity.\n"
            "BEGIN ISOLATION LEVEL REPEATABLE READ;\nSET LOCAL statement_timeout='60s';\n"

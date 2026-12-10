@@ -74,6 +74,36 @@ records still require reconciliation before any separate approval decision.
 Public Clerk access conditions or an actual browser challenge may require user
 action. Do not bypass them, buy bulk access, contact a provider, or invent proof.
 
+On December 9, 2026 the user specifically authorized the Lee Clerk conditions,
+which were accepted through the ordinary public browser. The first current-target
+capture retrieved PB 15 page 58 and four deeds (2013000001541, 2014000020644,
+2021000291946, 2022000137138): eleven original source-page images from five
+instruments. All images were hashed and visually reviewed before private intake.
+No OCR result or current title/access clearance was asserted.
+
+The exact observed GetDocumentImage URL route requires a positive document ID,
+explicit source page, index zero, normal image type, zero rotation and the public
+display time. Duplicate, authentication and signed parameters are rejected. Every
+image receipt retains original image page count one, source document total pages,
+selected source pages, instrument number, recording date and index cutoff. A
+selected plat page 58 of 101 must never be reported as the entire recorded plat.
+
+The pilot's 2021 and 2022 first-indexed legal descriptions referred to other lots
+in multi-parcel deeds. Their exhibits expressly include the pilot. Index matching
+alone cannot reconcile a deed. The 2014 intermediate deed likewise includes the
+pilot in its exhibit; reported transaction prices cover multiple parcels and do
+not establish an individual parcel price. The Clerk's displayed verified index
+cutoff was November 29, 2026, retained as a limitation rather than a claim that no
+later document exists.
+
+`lee_clerk_lookup_queue.py` prepares bounded lookup hints from the official
+monthly archive and current verified target/owner snapshot. It does not guess
+record URLs or certify vesting. Search those hints through the ordinary Clerk UI,
+read every deed/exhibit page, then prepare intake with the observed image URL and
+validated source-page metadata. `check_lee_clerk_intake_receipt.py` independently
+checks the archive and reports full deed coverage separately from selected plat
+pages. Successful archival intake never approves current title or seller contact.
+
 Existing local attachments use `prepare_lee_local_record_intake.py` and the
 distinct `local_clerk_attachment` source kind. Windows download metadata is an
 unverified source claim; signed query parameters are removed. Local inspection

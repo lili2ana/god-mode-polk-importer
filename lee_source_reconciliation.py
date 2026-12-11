@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -21,21 +22,39 @@ from run_lee_nwi_local_postgis import open_staging_connection, read_database_dsn
 
 
 FEMA_QUERY = 'https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/28/query'
+COUNTY_PARCEL_ITEM_ID = 'a69c335ad6e54fc0872f7ed47208f11e'
+COUNTY_WEBMAP_ITEM_ID = '6d85256505674998a599e1e68ed4991f'
+COUNTY_ITEM_OWNER = 'LeeCountyFLGIS'
+ARCGIS_ITEM_ROOT = 'https://www.arcgis.com/sharing/rest/content/items/'
+COUNTY_PARCEL_SERVICE = ('https://services2.arcgis.com/LvWGAAhHwbCJ2GMP/arcgis/rest/services/'
+                         'Lee_County_Parcels/FeatureServer')
+# The current county Data Explorer web map publishes this hosted layer. Its
+# official item states LCPA maintains the data and updates synchronize nightly.
+# The old two MapServer routes are one superseded transport, not two independent
+# sources to silently replace or count as successfully checked.
+LEGACY_COUNTY_QUERIES = (
+    'https://gismapserver.leegov.com/gisserver910/rest/services/Layers/ParcelAddress/MapServer/0/query',
+    'https://gismapserver.leegov.com/gisserver910/rest/services/DataExplorer/Parcels/MapServer/0/query',
+)
 PARCEL_SOURCES = {
-    'county_parcel_address': (
-        'https://gismapserver.leegov.com/gisserver910/rest/services/Layers/ParcelAddress/MapServer/0/query', 'STRAP'),
-    'county_data_explorer': (
-        'https://gismapserver.leegov.com/gisserver910/rest/services/DataExplorer/Parcels/MapServer/0/query', 'STRAP'),
+    'county_hosted_parcels': (COUNTY_PARCEL_SERVICE + '/0/query', 'STRAP'),
     'lcpa_parcel_fabric': (
         'https://gissvr.leepa.org/gissvr/rest/services/ParcelRoads2/MapServer/12/query', 'Name'),
 }
 MAX_UNRESOLVED = 1000
 MAX_QUARANTINE = 32
 BATCH_SIZE = 75
+COUNTY_SOURCE_MAX_AGE_HOURS = 26
 
 
 class SourceReconciliationError(ValueError):
     pass
+
+
+class CountySourceFreshnessError(SourceReconciliationError):
+    def __init__(self, last_edit_at):
+        super().__init__('County data edit is too old to support current absence claims; refresh remains unproven')
+        self.last_edit_at = last_edit_at
 
 
 def _validated_ids(values, pattern, maximum):
@@ -66,7 +85,7 @@ def read_scope(conn):
             _validated_ids(feature_ids, r'12071C_[A-Z0-9]+', MAX_QUARANTINE))
 
 
-def _read_json(session, url, params, timeout=30):
+def _read_json_object(session, url, params, timeout=30):
     response = session.get(url, params=params, timeout=(12, timeout), allow_redirects=False)
     response.raise_for_status()
     if response.is_redirect:
@@ -77,11 +96,91 @@ def _read_json(session, url, params, timeout=30):
     obj = response.json()
     if not isinstance(obj, dict) or obj.get('error') or obj.get('exceededTransferLimit'):
         raise SourceReconciliationError('Source error or truncated result')
+    return obj, hashlib.sha256(response.content).hexdigest()
+
+
+def _read_json(session, url, params, timeout=30):
+    obj, digest = _read_json_object(session, url, params, timeout)
     if not isinstance(obj.get('features'), list):
         raise SourceReconciliationError('Missing feature collection')
     if not all(isinstance(feature, dict) for feature in obj['features']):
         raise SourceReconciliationError('Malformed feature collection')
-    return obj, hashlib.sha256(response.content).hexdigest()
+    return obj, digest
+
+
+def check_county_authority(session, now=None):
+    """Require the current official publisher, web-map link and exact layer schema."""
+    now = now or datetime.now(timezone.utc)
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise SourceReconciliationError('Aware county-source check time required')
+    item, item_hash = _read_json_object(session, ARCGIS_ITEM_ROOT + COUNTY_PARCEL_ITEM_ID, {'f': 'json'})
+    webmap, webmap_hash = _read_json_object(session, ARCGIS_ITEM_ROOT + COUNTY_WEBMAP_ITEM_ID, {'f': 'json'})
+    if (item.get('id') != COUNTY_PARCEL_ITEM_ID or item.get('owner') != COUNTY_ITEM_OWNER
+            or item.get('type') != 'Feature Service' or item.get('access') != 'public'
+            or item.get('url') != COUNTY_PARCEL_SERVICE
+            or webmap.get('id') != COUNTY_WEBMAP_ITEM_ID or webmap.get('owner') != COUNTY_ITEM_OWNER
+            or webmap.get('type') != 'Web Map' or webmap.get('access') != 'public'):
+        raise SourceReconciliationError('Official county publisher or source identity changed')
+    data, data_hash = _read_json_object(session, ARCGIS_ITEM_ROOT + COUNTY_WEBMAP_ITEM_ID + '/data', {'f': 'json'})
+    layer_url = COUNTY_PARCEL_SERVICE + '/0'
+    layers = data.get('operationalLayers')
+    if not isinstance(layers, list):
+        raise SourceReconciliationError('Official county web map has no operational layers')
+    pending, published, visited = list(layers), False, 0
+    while pending:
+        layer = pending.pop()
+        visited += 1
+        if visited > 2000 or not isinstance(layer, dict):
+            raise SourceReconciliationError('Invalid or oversized county web-map layer tree')
+        if layer.get('title') == 'Parcels' and layer.get('url') == layer_url:
+            published = True
+        nested = layer.get('layers', [])
+        if not isinstance(nested, list):
+            raise SourceReconciliationError('Invalid county web-map layer tree')
+        pending.extend(nested)
+    if not published:
+        raise SourceReconciliationError('Current official web map no longer publishes the pinned parcel layer')
+    metadata, layer_hash = _read_json_object(session, layer_url, {'f': 'json'})
+    fields = metadata.get('fields')
+    strap = [field for field in fields if isinstance(field, dict) and field.get('name') == 'STRAP'] if isinstance(fields, list) else []
+    edited = metadata.get('editingInfo', {}).get('dataLastEditDate') if isinstance(metadata.get('editingInfo'), dict) else None
+    if (metadata.get('name') != 'Parcels' or metadata.get('type') != 'Feature Layer'
+            or metadata.get('geometryType') != 'esriGeometryPolygon'
+            or 'Query' not in str(metadata.get('capabilities', '')).split(',')
+            or metadata.get('maxRecordCount') != 2000
+            or len(strap) != 1 or strap[0].get('type') != 'esriFieldTypeString'
+            or type(strap[0].get('length')) is not int or strap[0]['length'] < 17
+            or type(edited) is not int or not 0 < edited <= now.timestamp()*1000):
+        raise SourceReconciliationError('Official county parcel schema or data-version metadata changed')
+    last_edit_at = datetime.fromtimestamp(edited/1000, timezone.utc).isoformat()
+    age_hours = (now.timestamp()-edited/1000)/3600
+    # dataLastEditDate is evidence of a data edit, not a nightly-refresh receipt.
+    # A fresh GET, metadata/schema edit or an unchanged quiet day cannot renew it.
+    if age_hours > COUNTY_SOURCE_MAX_AGE_HOURS:
+        raise CountySourceFreshnessError(last_edit_at)
+    return dict(status='OFFICIAL_COUNTY_PUBLISHED_SOURCE_VERIFIED',
+                item_url=ARCGIS_ITEM_ROOT + COUNTY_PARCEL_ITEM_ID,
+                webmap_url=ARCGIS_ITEM_ROOT + COUNTY_WEBMAP_ITEM_ID,
+                publisher=COUNTY_ITEM_OWNER, layer_url=layer_url,
+                source_data_last_edit_at=last_edit_at, source_data_age_hours=round(age_hours, 6),
+                source_data_max_age_hours=COUNTY_SOURCE_MAX_AGE_HOURS,
+                freshness_basis='DATA_LAST_EDIT_WITHIN_26_HOURS', source_refresh_attested=False,
+                response_sha256=dict(item=item_hash, webmap=webmap_hash, webmap_data=data_hash, layer=layer_hash))
+
+
+def source_failure(url, exc):
+    result = dict(status='SOURCE_CHECK_FAILED', source=url, error_type=type(exc).__name__)
+    if isinstance(exc, CountySourceFreshnessError):
+        result.update(source_freshness='STALE_DATA_EDIT_REFRESH_UNPROVEN',
+                      source_data_last_edit_at=exc.last_edit_at,
+                      source_data_max_age_hours=COUNTY_SOURCE_MAX_AGE_HOURS)
+    response = getattr(exc, 'response', None)
+    if isinstance(exc, requests.HTTPError) and response is not None:
+        result['http_status'] = response.status_code
+        # Request query strings contain private target IDs; never log them.
+        parts = urlsplit(response.url or url)
+        result['effective_source'] = urlunsplit((parts.scheme, parts.netloc, parts.path, '', ''))
+    return result
 
 
 def check_exact_parcels(session, straps, source):
@@ -100,7 +199,12 @@ def check_exact_parcels(session, straps, source):
         if len(obj['features']) >= 2000:
             raise SourceReconciliationError('Potential record-limit truncation')
         for feature in obj['features']:
-            value = (feature.get('attributes') or {}).get(field)
+            attributes = feature.get('attributes')
+            if not isinstance(attributes, dict):
+                raise SourceReconciliationError('Malformed source parcel attributes')
+            value = attributes.get(field)
+            if not isinstance(value, str) or not re.fullmatch(r'[A-Z0-9]{17}', value):
+                raise SourceReconciliationError('Malformed source parcel identity')
             if value not in batch:
                 raise SourceReconciliationError('Source returned a nonmatching identifier')
             found[value] += 1
@@ -162,16 +266,23 @@ def run_report(conn, session):
     report = dict(checked_at=datetime.now(timezone.utc).isoformat(),
                   project='ltwqgkcblvtscgldxvjw', mode='READ_ONLY',
                   scope=dict(unresolved_parcels=len(straps), quarantined_fema_features=len(feature_ids)),
-                  parcel_sources={}, clearance_authorized=False)
+                  parcel_sources={}, clearance_authorized=False,
+                  county_source_migration=dict(active_source='county_hosted_parcels',
+                    previous_queries=list(LEGACY_COUNTY_QUERIES),
+                    reason='CURRENT_OFFICIAL_WEBMAP_PUBLISHES_HOSTED_PARCEL_LAYER',
+                    previous_routes_checked=False))
     for name, source in PARCEL_SOURCES.items():
         try:
+            authority = check_county_authority(session) if name == 'county_hosted_parcels' else None
             report['parcel_sources'][name] = check_exact_parcels(session, straps, source)
+            if authority is not None:
+                report['parcel_sources'][name]['authority'] = authority
         except (requests.RequestException, SourceReconciliationError, ValueError) as exc:
-            report['parcel_sources'][name] = dict(status='SOURCE_CHECK_FAILED', error_type=type(exc).__name__)
+            report['parcel_sources'][name] = source_failure(source[0], exc)
     try:
         report['fema_live_source'] = check_fema_quarantine(session, feature_ids)
     except (requests.RequestException, SourceReconciliationError, ValueError) as exc:
-        report['fema_live_source'] = dict(status='SOURCE_CHECK_FAILED', error_type=type(exc).__name__)
+        report['fema_live_source'] = source_failure(FEMA_QUERY, exc)
     return report
 
 

@@ -47,6 +47,21 @@ class VerifiedExecutionTests(unittest.TestCase):
         self.assertEqual(intersect.call_args_list[1].kwargs['after'], 'p500')
         self.assertEqual(intersect.call_count, 2)
 
+    def test_fema_scan_rejects_repeated_or_backward_cursor(self):
+        for bad_cursor in ('p500', 'p499'):
+            with self.subTest(cursor=bad_cursor):
+                conn = MagicMock()
+                conn.cursor.return_value.__enter__.return_value.fetchone.side_effect = [('dataset',), (0,)]
+                with patch.dict('os.environ', {'STAGING_SUPABASE_DB_URL': DSN}), \
+                     patch.object(fema, 'open_staging_connection', return_value=conn), \
+                     patch.object(fema, 'run_local_intersection', side_effect=[
+                         (500, 0, 500, 'p500'), (500, 0, 500, bad_cursor),
+                         (0, 0, 0, bad_cursor)]) as intersect:
+                    with self.assertRaisesRegex(fema.NFHLInputError, 'cursor'):
+                        fema.main(['--intersect-only', '--write', '--scan-all', '--intersect-limit', '500'])
+                self.assertEqual(intersect.call_count, 2)
+                conn.close.assert_called_once()
+
     def test_source_quarantine_keeps_invalid_rings_unmodified(self):
         from shapely.geometry import Polygon, Point
         from shapely import wkt

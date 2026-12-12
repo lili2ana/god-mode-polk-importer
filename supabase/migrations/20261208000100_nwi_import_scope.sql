@@ -46,7 +46,18 @@ SELECT
   s.parcel_id,s.county,i.historical_site_address,
   g.source_url AS geometry_source_url,g.source_checked_at AS geometry_checked_at,
   (
-    g.parcel_id IS NOT NULL AND g.source_url LIKE 'https://gismapserver.leegov.com/%'
+    g.parcel_id IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM god_mode_ops.lee_geometry_source_refresh geometry_refresh_guard
+      WHERE geometry_refresh_guard.parcel_id=g.parcel_id
+        AND (
+          geometry_refresh_guard.status IN ('SOURCE_CHANGED_REVIEW','NO_CURRENT_MATCH')
+          OR geometry_refresh_guard.attempted_geometry_version_at IS DISTINCT FROM g.source_checked_at
+          OR (geometry_refresh_guard.verified_geometry_version_at IS NOT NULL
+              AND geometry_refresh_guard.verified_geometry_version_at IS DISTINCT FROM g.source_checked_at)
+        )
+    )
+    AND g.source_url LIKE 'https://gismapserver.leegov.com/%'
     AND g.source_objectid>0
     AND g.polygon_geojson->>'type' IN ('Polygon','MultiPolygon')
   ) AS geometry_verified,

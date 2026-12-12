@@ -50,6 +50,41 @@ def regression_query():
 
 
 class NWIScopePostGISTests(unittest.TestCase):
+    def test_geometry_refresh_guard_in_replacement_view(self):
+        migration = (ROOT/'supabase/migrations/20261208000100_nwi_import_scope.sql').read_text()
+        predicate = migration.split('g.parcel_id IS NOT NULL', 1)[1].split(') AS geometry_verified', 1)[0]
+        predicate = 'g.parcel_id IS NOT NULL' + predicate
+        predicate = predicate.replace('god_mode_ops.lee_geometry_source_refresh', 'refresh')
+        dsn = os.getenv('POLK_TEST_DB_URL', '')
+        if not dsn:
+            self.skipTest('Disposable database not configured')
+        if urlsplit(dsn).hostname not in ('localhost', '127.0.0.1', '::1'):
+            self.fail('This integration test accepts only a disposable local database')
+        import psycopg2
+        query = """WITH cases(parcel_id,status,attempted,verified) AS (
+          VALUES ('clean', 'VERIFIED', 1, 1),
+                 ('changed', 'SOURCE_CHANGED_REVIEW', 1, 1),
+                 ('missing', 'NO_CURRENT_MATCH', 1, 1),
+                 ('attempt_stale', 'VERIFIED', 0, 1),
+                 ('verified_stale', 'VERIFIED', 1, 0),
+                 ('attempt_null', 'VERIFIED', NULL, 1),
+                 ('no_refresh', NULL, NULL, NULL)
+        ), refresh AS (
+          SELECT parcel_id,status,attempted AS attempted_geometry_version_at,
+                 verified AS verified_geometry_version_at FROM cases WHERE status IS NOT NULL
+        ), geometries AS (
+          SELECT parcel_id,1 AS source_checked_at,1 AS source_objectid,
+                 'https://gismapserver.leegov.com/test' AS source_url,
+                 '{"type":"Polygon"}'::jsonb AS polygon_geojson FROM cases
+        ) SELECT array_agg(g.parcel_id ORDER BY g.parcel_id)
+          FROM geometries g WHERE """ + predicate
+        with psycopg2.connect(dsn) as conn:
+            conn.set_session(readonly=True)
+            with conn.cursor() as cur:
+                cur.execute(query)
+                self.assertEqual(cur.fetchone()[0], ['clean', 'no_refresh'])
+            conn.rollback()
+
     def test_production_scope_filter_on_postgis(self):
         dsn = os.getenv('POLK_TEST_DB_URL', '')
         if not dsn:

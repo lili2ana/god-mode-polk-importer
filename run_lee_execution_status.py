@@ -36,7 +36,7 @@ def collect(conn):
             WHERE f.parcel_id IS NULL OR d.load_status IS DISTINCT FROM 'VALIDATED' ''')
         missing_fema = cur.fetchone()[0]
         cur.execute('''SELECT count(*) FROM god_mode_ops.lee_parcel_geometry_postgis p
-            LEFT JOIN god_mode_ops.lee_parcel_nwi_intersections n USING(parcel_id)
+            LEFT JOIN god_mode_ops.v_lee_scoped_nwi_intersections n USING(parcel_id)
             LEFT JOIN god_mode_ops.nwi_static_datasets d ON d.dataset_id=n.dataset_id
             WHERE n.parcel_id IS NULL OR d.load_status IS DISTINCT FROM 'VALIDATED' ''')
         missing_nwi = cur.fetchone()[0]

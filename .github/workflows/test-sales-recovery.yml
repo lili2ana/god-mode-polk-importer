@@ -16,6 +16,38 @@ on:
 permissions:
   contents: read
 jobs:
+  nwi-scope-postgis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgis/postgis:17-3.5
+        env:
+          POSTGRES_PASSWORD: disposable-ci-only
+        ports: ['55433:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      POLK_TEST_DB_URL: postgresql://postgres:disposable-ci-only@localhost:55433/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'psycopg2-binary>=2.9,<3'
+      - name: Require PostGIS in the disposable test database
+        run: |
+          python - <<'PY'
+          import os,psycopg2
+          with psycopg2.connect(os.environ['POLK_TEST_DB_URL']) as conn:
+              with conn.cursor() as cur:
+                  cur.execute("SELECT count(*) FROM pg_extension WHERE extname='postgis'")
+                  assert cur.fetchone()[0] == 1, 'PostGIS required'
+          PY
+      - run: python -m unittest discover -s tests -p 'test_lee_nwi_scope_postgis.py' -v
   postgres-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 10

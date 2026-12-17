@@ -19,10 +19,9 @@ class NWIScopeTests(unittest.TestCase):
 
     def test_outside_or_incomplete_source_never_persists_zero_coverage(self):
         conn, cur = self.connection()
-        cur.fetchall.return_value = [('parcel',)]
-        cur.fetchone.side_effect = [('dataset',), None]
-        with self.assertRaisesRegex(nwi.NWIError, 'outside verified'):
-            nwi.intersect_parcels(conn, 'dataset', nwi.NWI_SOURCE_URL, 1, write=True)
+        cur.fetchall.side_effect = [[('parcel',)], []]
+        cur.fetchone.side_effect = [(1,), None]
+        self.assertEqual(nwi.intersect_parcels(conn, 'dataset', nwi.NWI_SOURCE_URL, 1, write=True), 0)
         conn.commit.assert_not_called()
         self.assertFalse(any('INSERT INTO' in c.args[0] for c in cur.execute.call_args_list))
 
@@ -49,7 +48,7 @@ class NWIScopeTests(unittest.TestCase):
     def test_legacy_or_expanded_queue_rebuilds_same_archive(self):
         for covers in (False, None):
             conn, cur = self.connection()
-            cur.fetchone.return_value = ('dataset', 'VALIDATED', covers)
+            cur.fetchone.side_effect = [('dataset', covers), (1,)]
             result = self.import_source(conn, lambda *args: iter([('hash','code','type','WETLAND','wkt')]))
             self.assertEqual(result, ('dataset', 1))
             statements = [c.args[0] for c in cur.execute.call_args_list]
@@ -60,13 +59,13 @@ class NWIScopeTests(unittest.TestCase):
 
     def test_scoped_unchanged_cache_can_be_reused_without_writes(self):
         conn, cur = self.connection()
-        cur.fetchone.return_value = ('dataset', 'VALIDATED', True)
+        cur.fetchone.side_effect = [('dataset', True), (1,)]
         self.assertEqual(self.import_source(conn, lambda *args: self.fail('cache reloaded')), ('dataset', 0))
         conn.commit.assert_not_called()
 
     def test_interrupted_refresh_cannot_publish_coverage(self):
         conn, cur = self.connection()
-        cur.fetchone.return_value = ('dataset', 'VALIDATED', True)
+        cur.fetchone.side_effect = [('dataset', True), (1,)]
         def broken(*args):
             raise nwi.NWIError('incomplete archive read')
         with self.assertRaises(nwi.NWIError):

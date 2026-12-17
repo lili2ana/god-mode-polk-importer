@@ -13,6 +13,7 @@ archive SHA-256, then loads only features around current verified Lee parcels.
 """
 import argparse
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -177,13 +178,10 @@ SELECT_INTERSECTIONS_SQL = '''
 WITH parcel AS (
   SELECT parcel_id, geom, extensions.ST_Area(extensions.ST_Transform(geom,26917)) AS parcel_area
   FROM god_mode_ops.lee_parcel_geometry_postgis p
-  WHERE parcel_id=%s AND EXISTS (
-    SELECT 1 FROM god_mode_ops.nwi_static_datasets d
-    WHERE d.dataset_id=%s AND d.load_status='VALIDATED'
-      AND d.feature_count>0 AND d.validated_at IS NOT NULL
-      AND d.import_scope IS NOT NULL
-      AND extensions.ST_Covers(d.import_scope,p.geom)
-  )
+  JOIN god_mode_ops.nwi_static_datasets d ON d.dataset_id=%s
+  WHERE p.parcel_id=%s AND d.source_url=%s AND d.load_status='VALIDATED'
+    AND d.feature_count>0 AND d.validated_at IS NOT NULL
+    AND extensions.ST_CoveredBy(p.geom,d.import_scope)
 ), overlapped AS (
   SELECT n.wetland_type,n.feature_class,
     extensions.ST_Intersection(p.geom,n.geom) AS clipped
@@ -270,53 +268,54 @@ def read_bbox_features(path, layer, crs, typ, attr, bbox, size=1500):
 
 def import_dataset(conn, archive_path, unpack_dir, digest, refresh=False):
     from psycopg2.extras import execute_values
-    path=unpack_geopackage(archive_path,unpack_dir)
-    layer,crs,typ,attr=select_wetlands_layer(path)
-    bounds=read_lee_bbox(conn)
+
+    path = unpack_geopackage(archive_path, unpack_dir)
+    layer, crs, typ, attr = select_wetlands_layer(path)
+    bounds = read_lee_bbox(conn)
     with conn.cursor() as cur:
         cur.execute('''INSERT INTO god_mode_ops.nwi_static_datasets
           (source_url,archive_sha256,load_status,spatial_scope,feature_count)
           VALUES(%s,%s,'LOADING','LEE_QUEUE_BBOX',0)
           ON CONFLICT(source_url,archive_sha256) DO UPDATE
           SET source_url=EXCLUDED.source_url
-          RETURNING dataset_id,load_status,
-            COALESCE(extensions.ST_Covers(import_scope,
-              extensions.ST_MakeEnvelope(%s,%s,%s,%s,4326)),false)''',
-          (NWI_SOURCE_URL,digest,*bounds))
-        dataset_id,status,covers_queue=cur.fetchone()
-        if status=='VALIDATED' and covers_queue and not refresh:
+          RETURNING dataset_id, load_status='VALIDATED' AND feature_count>0
+            AND validated_at IS NOT NULL AND COALESCE(
+            extensions.ST_CoveredBy(extensions.ST_MakeEnvelope(%s,%s,%s,%s,4326),import_scope),
+            false)''', (NWI_SOURCE_URL, digest, *bounds))
+        dataset_id, reusable = cur.fetchone()
+        if reusable and not refresh:
             conn.rollback()
-            return dataset_id,0
-        cur.execute("UPDATE god_mode_ops.nwi_static_datasets SET load_status='LOADING',validated_at=NULL,import_scope=NULL WHERE dataset_id=%s",(dataset_id,))
-        cur.execute('DELETE FROM god_mode_ops.lee_parcel_nwi_intersections WHERE dataset_id=%s',(dataset_id,))
-        cur.execute('DELETE FROM god_mode_ops.nwi_wetlands_polygons WHERE dataset_id=%s',(dataset_id,))
+            return dataset_id, 0
+        cur.execute('''UPDATE god_mode_ops.nwi_static_datasets
+            SET load_status='LOADING',validated_at=NULL,import_scope=NULL
+            WHERE dataset_id=%s''', (dataset_id,))
+    # Publish invalidation before rebuilding. Interrupted refreshes must not
+    # leave the previous crop available as current evidence.
     conn.commit()
-    count,batch_rows=0,[]
-    for h,code,t,cls,wkt in read_bbox_features(path,layer,crs,typ,attr,bounds):
-        batch_rows.append((dataset_id,h,code,t,cls,wkt))
-        if len(batch_rows)>=400:
-            with conn.cursor() as cur:
-                execute_values(cur,'''INSERT INTO god_mode_ops.nwi_wetlands_polygons
+
+    with conn, conn.cursor() as cur:
+        cur.execute('''SELECT 1 FROM god_mode_ops.nwi_static_datasets
+            WHERE dataset_id=%s AND load_status='LOADING' FOR UPDATE''', (dataset_id,))
+        if not cur.fetchone():
+            raise NWIError('Concurrent NWI import already completed')
+        cur.execute('DELETE FROM god_mode_ops.nwi_wetlands_polygons WHERE dataset_id=%s', (dataset_id,))
+        features = read_bbox_features(path, layer, crs, typ, attr, bounds)
+        count = 0
+        while batch := list(islice(features, 400)):
+            execute_values(cur, '''INSERT INTO god_mode_ops.nwi_wetlands_polygons
                 (dataset_id,feature_hash,attribute_code,wetland_type,feature_class,geom)
-                VALUES %s ON CONFLICT(dataset_id,feature_hash) DO NOTHING''',batch_rows,
+                VALUES %s ON CONFLICT(dataset_id,feature_hash) DO NOTHING''',
+                [(dataset_id, *feature) for feature in batch],
                 template="(%s,%s,%s,%s,%s,extensions.ST_Multi(extensions.ST_GeomFromText(%s,4326)))")
-            conn.commit();count+=len(batch_rows);batch_rows.clear()
-    if batch_rows:
-        with conn.cursor() as cur:
-            execute_values(cur,'''INSERT INTO god_mode_ops.nwi_wetlands_polygons
-            (dataset_id,feature_hash,attribute_code,wetland_type,feature_class,geom)
-            VALUES %s ON CONFLICT(dataset_id,feature_hash) DO NOTHING''',batch_rows,
-            template="(%s,%s,%s,%s,%s,extensions.ST_Multi(extensions.ST_GeomFromText(%s,4326)))")
-        conn.commit();count+=len(batch_rows)
-    if not count:
-        raise NWIError('No NWI polygons in Lee bounding box; cannot validate source')
-    with conn.cursor() as cur:
+            count += len(batch)
+        if not count:
+            raise NWIError('No NWI polygons in Lee bounding box; cannot validate source')
         cur.execute('''UPDATE god_mode_ops.nwi_static_datasets SET
-          load_status='VALIDATED',retrieved_at=now(),feature_count=(SELECT count(*) FROM god_mode_ops.nwi_wetlands_polygons WHERE dataset_id=%s),
-          validated_at=now(),import_scope=extensions.ST_MakeEnvelope(%s,%s,%s,%s,4326)
-          WHERE dataset_id=%s''',(dataset_id,*bounds,dataset_id))
-    conn.commit()
-    return dataset_id,count
+          load_status='VALIDATED',retrieved_at=now(),
+          feature_count=(SELECT count(*) FROM god_mode_ops.nwi_wetlands_polygons WHERE dataset_id=%s),
+          import_scope=extensions.ST_MakeEnvelope(%s,%s,%s,%s,4326),
+          validated_at=now() WHERE dataset_id=%s''', (dataset_id, *bounds, dataset_id))
+    return dataset_id, count
 
 
 def validated_dataset(conn):
@@ -325,7 +324,7 @@ def validated_dataset(conn):
           WHERE load_status='VALIDATED' AND feature_count>0 AND validated_at IS NOT NULL
             AND import_scope IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM god_mode_ops.lee_parcel_geometry_postgis p
-              WHERE NOT extensions.ST_Covers(d.import_scope,p.geom))
+              WHERE NOT extensions.ST_CoveredBy(p.geom,d.import_scope))
           ORDER BY validated_at DESC LIMIT 1""")
         result=cur.fetchone()
     conn.rollback()
@@ -340,9 +339,12 @@ def intersect_parcels(conn,dataset_id,source_url,limit,write=False):
         with conn.cursor() as cur:
             cur.execute('''SELECT p.parcel_id FROM god_mode_ops.lee_parcel_geometry_postgis p
               JOIN god_mode_ops.lee_parcel_qualification_screening s USING(parcel_id)
+              JOIN god_mode_ops.nwi_static_datasets d ON d.dataset_id=%s
               LEFT JOIN god_mode_ops.lee_parcel_nwi_intersections i
-                ON i.parcel_id=p.parcel_id AND i.dataset_id=%s
+                ON i.parcel_id=p.parcel_id AND i.dataset_id=d.dataset_id
+                AND i.computed_at>=GREATEST(d.validated_at,p.source_checked_at)
               WHERE s.county='Lee County'
+              AND d.load_status='VALIDATED' AND extensions.ST_CoveredBy(p.geom,d.import_scope)
               AND i.parcel_id IS NULL AND p.parcel_id>%s
               ORDER BY p.parcel_id LIMIT %s''',(dataset_id,cursor,min(100,limit-processed)))
             ids=[r[0] for r in cur.fetchall()]
@@ -351,18 +353,19 @@ def intersect_parcels(conn,dataset_id,source_url,limit,write=False):
         for pid in ids:
             cursor=pid
             with conn.cursor() as cur:
-                # Hold source and parcel stable until the computed result is persisted.
-                cur.execute('''SELECT d.dataset_id FROM god_mode_ops.nwi_static_datasets d
-                  CROSS JOIN god_mode_ops.lee_parcel_geometry_postgis p
-                  WHERE d.dataset_id=%s AND p.parcel_id=%s AND d.source_url=%s
-                  FOR SHARE OF d,p''',(dataset_id,pid,source_url))
-                if not cur.fetchone():
-                    raise NWIError('Missing official dataset or parcel geometry')
-                cur.execute(SELECT_INTERSECTIONS_SQL,(pid,dataset_id,dataset_id))
+                if write:
+                    cur.execute('''SELECT 1 FROM god_mode_ops.nwi_static_datasets d
+                      CROSS JOIN god_mode_ops.lee_parcel_geometry_postgis p
+                      WHERE d.dataset_id=%s AND p.parcel_id=%s AND d.source_url=%s
+                      FOR SHARE OF d,p''', (dataset_id, pid, source_url))
+                    if not cur.fetchone():
+                        conn.rollback()
+                        continue
+                cur.execute(SELECT_INTERSECTIONS_SQL,(dataset_id,pid,source_url,dataset_id))
                 result=cur.fetchone()
             if not result:
                 conn.rollback()
-                raise NWIError('Parcel is outside verified NWI import coverage or dataset is incomplete')
+                continue  # Geometry disappeared or moved outside the loaded area.
             record=validate_results(*result)
             if write:
                 with conn.cursor() as cur:
@@ -388,7 +391,7 @@ def intersect_parcels(conn,dataset_id,source_url,limit,write=False):
         with conn.cursor() as cur:
             cur.execute('''UPDATE god_mode_ops.lee_parcel_api_jobs SET
               job_status='PARTIAL_NWI_POSTGIS_EVIDENCE_VERIFIED',
-              parcels_processed=(SELECT count(*) FROM god_mode_ops.lee_parcel_nwi_intersections
+              parcels_processed=(SELECT count(*) FROM god_mode_ops.v_lee_scoped_nwi_intersections
                  WHERE dataset_id=%s), endpoint_verified=true,endpoint_checked_at=now(),
               verification_source_url=%s,block_reason=NULL,updated_at=now()
               WHERE source_name='USFWS_NWI' ''',(dataset_id,source_url))
@@ -402,7 +405,8 @@ def main(argv=None):
     parser.add_argument('--official-source-confirmed', action='store_true',
                         help='Confirm that a local archive came from the FWS Florida download link')
     parser.add_argument('--download-dir', type=Path)
-    parser.add_argument('--refresh-source',action='store_true')
+    parser.add_argument('--refresh-source', action='store_true',
+                        help='Rebuild the official source crop even if the archive hash is unchanged')
     parser.add_argument('--import-only', action='store_true')
     parser.add_argument('--intersect-only', action='store_true')
     parser.add_argument('--limit', type=int,default=25)
@@ -410,17 +414,19 @@ def main(argv=None):
     opts=parser.parse_args(argv)
     if opts.archive and not opts.official_source_confirmed:
         parser.error('--archive requires --official-source-confirmed')
-    if opts.import_only and opts.intersect_only:
-        parser.error('Choose either import-only or intersect-only')
+    if opts.intersect_only and (opts.import_only or opts.refresh_source):
+        parser.error('--intersect-only cannot be combined with source import or refresh')
     if opts.limit<1 or opts.limit>2710:
         parser.error('--limit must be 1..2710')
+    if not opts.write and not opts.intersect_only:
+        print('DRY RUN: source URL verified; archive not downloaded without --write')
+        return 0
     dsn=read_database_dsn()
     conn=open_staging_connection(dsn)
     try:
+        if not opts.write:
+            conn.set_session(readonly=True)
         if not opts.intersect_only:
-            if not opts.write:
-                print('DRY RUN: source URL verified; archive not downloaded without --write')
-                return 0
             with tempfile.TemporaryDirectory() as tmp:
                 base=opts.download_dir or Path(tmp)
                 base.mkdir(parents=True,exist_ok=True)

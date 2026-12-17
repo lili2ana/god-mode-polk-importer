@@ -47,7 +47,9 @@ jobs:
                   cur.execute("SELECT count(*) FROM pg_extension WHERE extname='postgis'")
                   assert cur.fetchone()[0] == 1, 'PostGIS required'
           PY
-      - run: python -m unittest discover -s tests -p 'test_lee_nwi_scope_postgis.py' -v
+      - run: |
+          python -m unittest discover -s tests -p 'test_lee_nwi_scope_postgis.py' -v
+          python -m unittest discover -s tests -p 'test_lee_migration_replay_postgis.py' -v
   postgres-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 10

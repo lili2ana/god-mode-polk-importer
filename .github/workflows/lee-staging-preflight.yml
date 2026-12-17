@@ -1,0 +1,38 @@
+name: Lee staging read-only preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    if: github.repository == 'lili2ana/god-mode-polk-importer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'psycopg2-binary==2.9.11'
+      - name: Verify staging identity, roles, and guards in a read-only transaction
+        env:
+          STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+          SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from check_lee_staging_preflight import main
+
+          cert = os.environ.get('SUPABASE_DB_CA_CERT', '').strip()
+          if cert:
+              path = Path(os.environ['RUNNER_TEMP']) / 'lee-preflight-ca.pem'
+              path.write_text(cert + '\n')
+              os.environ['PGSSLROOTCERT'] = str(path)
+          raise SystemExit(main())
+          PY

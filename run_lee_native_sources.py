@@ -118,6 +118,8 @@ def main(argv=None):
     conn=None
     try:
         conn=open_staging_connection(read_database_dsn())
+        if not args.write:
+            conn.set_session(readonly=True)
         targets=read_targets(conn)
         if args.source=='tax':
             from export_lee_tax_public_ui import export_report

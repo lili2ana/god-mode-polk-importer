@@ -387,6 +387,8 @@ def main(argv=None):
         raise NFHLInputError('Staging-only STAGING_SUPABASE_DB_URL required; no production DB access')
     conn=open_staging_connection(dsn)
     try:
+        if not args.write:
+            conn.set_session(readonly=True)
         if args.intersect_only:
             with conn.cursor() as cur:
                 cur.execute("""SELECT dataset_id FROM god_mode_ops.fema_nfhl_static_datasets

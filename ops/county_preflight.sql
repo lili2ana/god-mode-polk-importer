@@ -20,23 +20,6 @@ begin
 exception when others then return false;
 end $$;
 
-create or replace function god_mode_ops.county_distress_verified(p_parcel text,p_county text)
-returns boolean language sql stable set search_path = '' as $$
-select coalesce((select case when lower(p_county)='polk' then god_mode_ops.seller_dd_eligible(p.id)
-else exists (
-  select 1 from public.property_distress_signals s
-  where s.property_id=p.id and s.parcel_id=p.parcel_id and s.signal_status='verified'
-    and s.verified_at between now()-interval '7 days' and now()
-    and length(s.source_record_id)>0 and s.source_url like 'https://%'
-    and s.raw_data->>'current_pa_parcel_id'=p.parcel_id
-    and s.raw_data->>'current_pa_owner'=p.owner_name
-    and s.raw_data->>'source_document_sha256' ~ '^[a-f0-9]{64}$'
-    and ((s.signal_type='lis_pendens_recorded' and s.raw_data->'subsequent_release_found'='false'::jsonb)
-      or (s.signal_type='tax_delinquent' and s.amount>0)
-      or (s.signal_type='absentee_longheld_vacant' and s.raw_data->'absentee'='true'::jsonb
-        and s.raw_data->'vacant'='true'::jsonb and jsonb_typeof(s.raw_data->'held_years')='number'
-        and (s.raw_data->>'held_years')::numeric>=10))
-) end from public.properties p where p.parcel_id=p_parcel and lower(p.county)=lower(p_county)),false)
-$$;
-revoke all on function god_mode_ops.county_preflight_pass(jsonb,text,text,numeric),god_mode_ops.county_distress_verified(text,text) from public,anon,authenticated;
-grant execute on function god_mode_ops.county_preflight_pass(jsonb,text,text,numeric),god_mode_ops.county_distress_verified(text,text) to service_role;
+-- Distress verification is installed separately by distress_evidence.sql.
+revoke all on function god_mode_ops.county_preflight_pass(jsonb,text,text,numeric) from public,anon,authenticated;
+grant execute on function god_mode_ops.county_preflight_pass(jsonb,text,text,numeric) to service_role;

@@ -24,10 +24,13 @@ def regression_query():
         ('legacy','inside',false,'VALIDATED',true,true,true),
         ('loading','inside',true,'LOADING',true,true,true),
         ('stale','inside',true,'VALIDATED',false,true,true),
+        ('stale_geom','inside',true,'VALIDATED',true,true,true),
         ('bad_hash','inside',true,'VALIDATED',true,false,true),
         ('bad_url','inside',true,'VALIDATED',true,true,false)
     ), parcels AS (
-      SELECT parcel_id, CASE shape
+      SELECT parcel_id, CASE WHEN parcel_id='stale_geom'
+        THEN '2026-12-08T00:02:00Z'::timestamptz
+        ELSE '2026-12-08T00:00:00Z'::timestamptz END AS source_checked_at, CASE shape
         WHEN 'inside' THEN extensions.ST_MakeEnvelope(-81.69,26.51,-81.61,26.59,4326)
         WHEN 'boundary' THEN extensions.ST_MakeEnvelope(-81.7,26.5,-81.6,26.6,4326)
         WHEN 'partial' THEN extensions.ST_MakeEnvelope(-81.65,26.55,-81.55,26.65,4326)
@@ -51,8 +54,8 @@ def regression_query():
 
 class NWIScopePostGISTests(unittest.TestCase):
     def test_geometry_refresh_guard_in_replacement_view(self):
-        migration = (ROOT/'supabase/migrations/20261208000100_nwi_import_scope.sql').read_text()
-        predicate = migration.split('g.parcel_id IS NOT NULL', 1)[1].split(') AS geometry_verified', 1)[0]
+        migration = (ROOT/'supabase/migrations/20261107223300_lee_master_screening_sources.sql').read_text()
+        predicate = migration.split('g.parcel_id IS NOT NULL', 1)[1].split(') IS TRUE AS geometry_verified', 1)[0]
         predicate = 'g.parcel_id IS NOT NULL' + predicate
         predicate = predicate.replace('god_mode_ops.lee_geometry_source_refresh', 'refresh')
         dsn = os.getenv('POLK_TEST_DB_URL', '')

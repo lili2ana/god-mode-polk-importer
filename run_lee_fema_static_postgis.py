@@ -387,6 +387,8 @@ def main(argv=None):
         raise NFHLInputError('Staging-only STAGING_SUPABASE_DB_URL required; no production DB access')
     conn=open_staging_connection(dsn)
     try:
+        if not args.write:
+            conn.set_session(readonly=True)
         if args.intersect_only:
             with conn.cursor() as cur:
                 cur.execute("""SELECT dataset_id FROM god_mode_ops.fema_nfhl_static_datasets
@@ -420,7 +422,10 @@ def main(argv=None):
         attempted=saved=unverified=0
         cursor=''
         while True:
-            a,b,c,cursor=run_local_intersection(conn,dataset_id,args.intersect_limit,after=cursor,return_cursor=True)
+            a,b,c,next_cursor=run_local_intersection(conn,dataset_id,args.intersect_limit,after=cursor,return_cursor=True)
+            if a and next_cursor <= cursor:
+                raise NFHLInputError('FEMA parcel cursor did not advance')
+            cursor=next_cursor
             attempted+=a; saved+=b; unverified+=c
             if not args.scan_all or a < args.intersect_limit:
                 break

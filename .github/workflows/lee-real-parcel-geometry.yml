@@ -2,6 +2,10 @@ name: Lee County verified GIS, FEMA, and NWI staging
 on:
   workflow_dispatch:
     inputs:
+      write:
+        description: Import verified geometry or overlays into private staging
+        type: boolean
+        default: false
       stage:
         description: 'Which staging job to run (geometry full, geometry batch, or FEMA pilot)'
         required: true
@@ -20,6 +24,8 @@ permissions:
 concurrency:
   group: lee-staging-source-verified-spatial
   cancel-in-progress: false
+env:
+  WRITE_MODE: ${{ github.repository == 'lili2ana/god-mode-polk-importer' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.write == true }}
 jobs:
   verified-geometry:
     if: ${{ github.event_name == 'schedule' || inputs.stage == 'geometry-full' || inputs.stage == 'geometry-batch' }}
@@ -53,13 +59,13 @@ jobs:
       - name: Acquire only genuine Lee parcel polygons into private staging
         env:
           LIMIT: ${{ inputs.batch_limit || 500 }}
-          IS_FULL: ${{ github.event_name == 'schedule' || inputs.stage == 'geometry-full' }}
+          IS_FULL: ${{ inputs.stage == 'geometry-full' }}
         run: |
-          if [ "$IS_FULL" = 'true' ]; then
-            python run_lee_parcel_geometry_worker.py --limit 500 --delay 0.25 --write --all
-          else
-            python run_lee_parcel_geometry_worker.py --limit "$LIMIT" --delay 0.25 --write
-          fi
+          opts=(--limit "$LIMIT" --delay 0.25)
+          if [ "$IS_FULL" = true ]; then opts=(--limit 500 --delay 0.25 --all); fi
+          if [ "$WRITE_MODE" = true ]; then opts+=(--write); fi
+          python run_lee_parcel_geometry_worker.py "${opts[@]}"
+
   fema-pilot:
     if: ${{ inputs.stage == 'fema-pilot' }}
     runs-on: ubuntu-latest
@@ -90,7 +96,10 @@ jobs:
       - name: Test real FEMA service and write only verified intersections
         env:
           LIMIT: ${{ inputs.batch_limit || 10 }}
-        run: python run_lee_fema_nfhl_worker.py --limit "$LIMIT" --write
+        run: |
+          opts=()
+          if [ "$WRITE_MODE" = true ]; then opts+=(--write); fi
+          python run_lee_fema_nfhl_worker.py --limit "$LIMIT" "${opts[@]}"
 
   fema-local-import:
     if: ${{ inputs.stage == 'fema-local-import' }}
@@ -121,7 +130,10 @@ jobs:
               with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\\n')
           PY
       - name: Download official Lee NFHL county archive and compute local PostGIS intersections
-        run: python run_lee_fema_static_postgis.py --write --download-dir "$RUNNER_TEMP/lee-nfhl" --intersect-limit 25
+        run: |
+          opts=()
+          if [ "$WRITE_MODE" = true ]; then opts+=(--write); fi
+          python run_lee_fema_static_postgis.py --download-dir "$RUNNER_TEMP/lee-nfhl" --intersect-limit 25 "${opts[@]}"
 
   fema-local-intersect:
     if: ${{ inputs.stage == 'fema-local-intersect' }}
@@ -153,7 +165,10 @@ jobs:
       - name: Intersect only validated local FEMA archive with verified Lee parcel geometries
         env:
           LIMIT: ${{ inputs.batch_limit || 25 }}
-        run: python run_lee_fema_static_postgis.py --intersect-only --intersect-limit "$LIMIT" --write
+        run: |
+          opts=()
+          if [ "$WRITE_MODE" = true ]; then opts+=(--write); fi
+          python run_lee_fema_static_postgis.py --intersect-only --intersect-limit "$LIMIT" "${opts[@]}"
 
   nwi-local-import:
     if: ${{ inputs.stage == 'nwi-local-import' }}
@@ -185,7 +200,10 @@ jobs:
               with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
           PY
       - name: Download official Florida NWI GeoPackage and import Lee spatial subset
-        run: python run_lee_nwi_local_postgis.py --import-only --write --download-dir "$RUNNER_TEMP/lee-nwi"
+        run: |
+          opts=()
+          if [ "$WRITE_MODE" = true ]; then opts+=(--write); fi
+          python run_lee_nwi_local_postgis.py --import-only --download-dir "$RUNNER_TEMP/lee-nwi" "${opts[@]}"
 
   nwi-local-intersect:
     if: ${{ inputs.stage == 'nwi-local-intersect' }}
@@ -217,4 +235,7 @@ jobs:
       - name: Compute local, source-backed NWI wetlands coverage
         env:
           LIMIT: ${{ inputs.batch_limit || 25 }}
-        run: python run_lee_nwi_local_postgis.py --intersect-only --limit "$LIMIT" --write
+        run: |
+          opts=()
+          if [ "$WRITE_MODE" = true ]; then opts+=(--write); fi
+          python run_lee_nwi_local_postgis.py --intersect-only --limit "$LIMIT" "${opts[@]}"

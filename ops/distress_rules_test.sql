@@ -14,6 +14,9 @@ begin
  if not god_mode_ops.distress_evidence_qualifies(d,'P','Lee','OWNER') then raise exception 'verified older unpaid tax certificate rejected'; end if;
  if god_mode_ops.distress_evidence_qualifies(d||jsonb_build_object('delinquent_since',current_date-interval '12 months'),'P','Lee','OWNER') then raise exception '12-month threshold not strict'; end if;
  if god_mode_ops.distress_evidence_qualifies(d||'{"amount_due":0}','P','Lee','OWNER') then raise exception 'paid tax certificate accepted'; end if;
+ if not god_mode_ops.distress_evidence_qualifies(d||'{"amount_due":"125.50"}','P','Lee','OWNER') then raise exception 'finite decimal-string certificate balance rejected'; end if;
+ if god_mode_ops.distress_evidence_qualifies(d||'{"amount_due":"NaN"}','P','Lee','OWNER') then raise exception 'NaN tax certificate balance accepted'; end if;
+ if god_mode_ops.distress_evidence_qualifies(d||'{"amount_due":"Infinity"}','P','Lee','OWNER') then raise exception 'infinite tax certificate balance accepted'; end if;
  if god_mode_ops.distress_evidence_qualifies('{}','P','Lee','OWNER') then raise exception 'missing evidence accepted'; end if;
 end $$;
 begin;

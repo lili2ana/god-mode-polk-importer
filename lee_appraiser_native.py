@@ -281,7 +281,7 @@ def read_monthly(path: Path, target_straps: set[str], today: date | None = None)
 
 
 def read_annual(path: Path, target_straps: set[str], year: int,
-                today: date | None = None) -> tuple[dict, dict]:
+                today: date | None = None, *, include_land_attributes: bool = False) -> tuple[dict, dict]:
     today = today or datetime.now(timezone.utc).date()
     if not 2020 <= year <= today.year:
         raise NativeAppraiserError('Annual roll year is invalid')
@@ -299,7 +299,10 @@ def read_annual(path: Path, target_straps: set[str], year: int,
         expected = int(marker[1].replace(',',''))
         if not 1 <= expected <= 1_500_000:
             raise NativeAppraiserError('Annual documented row count exceeds bounds')
-        stream, reader = _reader(z, data_name, ',', ANNUAL_REQUIRED)
+        required = ANNUAL_REQUIRED
+        if include_land_attributes:
+            required = required | {'DORland', 'BuildingCount'}
+        stream, reader = _reader(z, data_name, ',', required)
         found = {}
         count = 0
         with stream:
@@ -317,6 +320,8 @@ def read_annual(path: Path, target_straps: set[str], year: int,
                 if row['Confidential'].strip() not in ('','0'):
                     continue
                 found[strap] = dict(annual_just_value=str(_amount(row['JustValue'])), valuation_year=year)
+                if include_land_attributes:
+                    found[strap].update(dor_code=row['DORland'].strip(), building_count=row['BuildingCount'].strip())
         if count != expected:
             raise NativeAppraiserError('Annual row count does not reconcile to its field list')
         return found, dict(source_url=annual_url(year),archive_sha256=sha256_file(Path(path)),

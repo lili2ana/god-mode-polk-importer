@@ -34,9 +34,10 @@ INSERT INTO god_mode_ops.fema_nfhl_static_datasets
 SELECT fema_id,'NFHL_12071C','https://msc.fema.gov/portal/downloadProduct?productID=NFHL_12071C',
   md5(fema_id::text)||md5(fema_id::text),1,'VALIDATED' FROM master_geometry_fixture;
 INSERT INTO god_mode_ops.nwi_static_datasets
-  (dataset_id,source_url,archive_sha256,feature_count,load_status,validated_at)
+  (dataset_id,source_url,archive_sha256,feature_count,load_status,validated_at,import_scope)
 SELECT nwi_id,'https://documentst.ecosphere.fws.gov/wetlands/data/State-Downloads/FL_geopackage_wetlands.zip',
-  md5(nwi_id::text)||md5(nwi_id::text),1,'VALIDATED',now() FROM master_geometry_fixture;
+  md5(nwi_id::text)||md5(nwi_id::text),1,'VALIDATED',now(),
+  extensions.ST_MakeEnvelope(-81.66,26.59,-81.64,26.61,4326) FROM master_geometry_fixture;
 INSERT INTO god_mode_ops.lee_parcel_fema_intersections
   (parcel_id,local_dataset_id,fema_flood_zone,fema_flood_category,sfha_overlap_pct,mixed_zones,
    review_status,overlap_breakdown,source_feature_count,source_url,fema_coverage_pct)
@@ -72,7 +73,7 @@ SELECT parcel_id,true,true,true,'https://or.leeclerk.org/synthetic-geometry-roll
 DO $$ BEGIN
   IF NOT EXISTS(SELECT 1 FROM god_mode_ops.v_lee_master_screening_source s
       JOIN master_geometry_fixture f USING(parcel_id)
-      WHERE s.geometry_verified AND s.evidence_screening_status='QUALIFIED_FOR_CONTACT_ENRICHMENT') THEN
+      WHERE s.geometry_verified AND s.evidence_screening_status='HOLD_NWI_EVIDENCE') THEN
     RAISE EXCEPTION 'Legacy source fixture did not establish the positive geometry baseline';
   END IF;
 END $$;
@@ -107,8 +108,8 @@ BEGIN
   SELECT m.* INTO STRICT cached_row FROM god_mode_ops.lee_master_screening m
     JOIN master_geometry_fixture f USING(parcel_id);
   IF cached_row.geometry_verified IS DISTINCT FROM expect_verified
-     OR cached_row.eligible_for_contact IS DISTINCT FROM expect_verified THEN
-    RAISE EXCEPTION 'Cached master eligibility failed to follow the current geometry proof';
+     OR cached_row.eligible_for_contact THEN
+    RAISE EXCEPTION 'Cached master did not preserve the geometry proof and independent wetland hold';
   END IF;
 END $$;
 SELECT pg_temp.assert_geometry_state(true);

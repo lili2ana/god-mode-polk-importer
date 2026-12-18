@@ -162,6 +162,8 @@ def main(argv=None):
     conn=None
     try:
         conn=open_staging_connection(read_database_dsn())
+        if not args.write:
+            conn.set_session(readonly=True)
         with build_session() as session:
             report=run(conn,session,args.limit,args.stale_days,args.write,args.delay)
         code=0 if report['execution_status']=='COMPLETED' else 1

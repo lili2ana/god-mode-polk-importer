@@ -11,7 +11,7 @@ import argparse
 import calendar
 from collections import Counter, defaultdict
 import csv
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
 import hashlib
 import json
@@ -25,6 +25,8 @@ SOURCE_URL = 'https://county-taxes.net/fl-lee/reports/real-estate'
 STATUTE_URL = ('https://www.leg.state.fl.us/Statutes/index.cfm?App_mode=Display_Statute&'
                'URL=0100-0199/0197/Sections/0197.333.html')
 OWNER_SOURCE_MAX_AGE_DAYS = 45
+LEAD_REVIEW_CAPTURE_MAX_AGE = timedelta(hours=26)
+VACANT_LAND_USE_CODES = {'00': 'VACANT_RESIDENTIAL', '10': 'VACANT_COMMERCIAL'}
 REQUIRED_CURRENT_EVIDENCE = [
     'CURRENT_OFFICIAL_ACCOUNT_AND_PAYMENT_RECONCILIATION',
     'CURRENT_CERTIFICATE_STATUS_AND_ISSUANCE_RECORD',
@@ -218,6 +220,36 @@ def parse_candidates(path, tax_year, expected_count, observed_at, targets, appra
             outreach_sent=0))
 
 
+def build_lead_review(records, observed_at, now):
+    """Screen a current report for preliminary 60-day review without altering intake."""
+    observed_at = _observed(observed_at)
+    now = _observed(now)
+    capture_current = now - LEAD_REVIEW_CAPTURE_MAX_AGE <= observed_at <= now
+    candidates = []
+    if capture_current:
+        for record in records:
+            if (record['source_row_count'] != 1 or record['reported_status'] != 'UNPAID'
+                    or record['amount_due'] is None or Decimal(record['amount_due']) <= 0):
+                continue
+            use_code = record['source_rows'][0]['use_code'].strip()
+            land_use = VACANT_LAND_USE_CODES.get(use_code)
+            earliest = date.fromisoformat(record['statutory_earliest_candidate_date'])
+            elapsed = (observed_at.date() - earliest).days
+            if land_use and elapsed > 60:
+                candidates.append(dict(parcel_id=record['parcel_id'], tax_year=record['tax_year'],
+                    use_code=use_code, land_use_hint=land_use, reported_unpaid_balance=record['amount_due'],
+                    certificate_status=record['certificate_status'],
+                    owner_exact_match=record['owner_exact_match'],
+                    statutory_earliest_candidate_date=earliest.isoformat(),
+                    days_since_statutory_earliest_candidate_date=elapsed,
+                    verification_status='REVIEW_REQUIRED', actual_age_verified=False,
+                    active_distress_verified=False,
+                    required_current_evidence=record['required_current_evidence']))
+    candidates.sort(key=lambda row: (not row['owner_exact_match'], row['parcel_id']))
+    return dict(source_capture_current=capture_current, source_capture_at=observed_at.isoformat(),
+                candidates=candidates)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--csv',type=Path,required=True)
@@ -233,9 +265,12 @@ def main(argv=None):
         raise ValueError('Appraiser source snapshot is missing or excessive')
     result = parse_candidates(args.csv,args.tax_year,args.visible_count,args.observed_at,
         read_targets(args.targets_json),json.loads(args.appraisers_json.read_text(encoding='utf-8-sig')))
+    result['lead_review'] = build_lead_review(result['records'], args.observed_at, datetime.now(timezone.utc))
     args.output.parent.mkdir(parents=True,exist_ok=True)
     args.output.write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8',newline='\n')
-    print(json.dumps(dict(result['summary'],source_sha256=result['source_manifest']['raw_sha256']),sort_keys=True))
+    print(json.dumps(dict(result['summary'],source_sha256=result['source_manifest']['raw_sha256'],
+        lead_review_count=len(result['lead_review']['candidates']),
+        lead_review_capture_current=result['lead_review']['source_capture_current']),sort_keys=True))
 
 
 if __name__=='__main__':

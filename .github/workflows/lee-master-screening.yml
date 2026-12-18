@@ -1,6 +1,11 @@
 name: Lee County God Mode master evidence screening
 on:
   workflow_dispatch:
+    inputs:
+      write:
+        description: Refresh the private staging master table
+        type: boolean
+        default: false
   schedule:
     - cron: '45 11 * * *'
 permissions:
@@ -10,9 +15,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   evaluate-staging-only:
+    if: github.repository == 'lili2ana/god-mode-polk-importer' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      WRITE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.write == true }}
       STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
       SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
     steps:
@@ -34,4 +41,7 @@ jobs:
               with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
           PY
       - name: Evaluate current verified evidence (no CRM writes)
-        run: python -u run_lee_master_screening.py --write
+        run: |
+          opts=()
+          if [ "$WRITE_MODE" = true ]; then opts+=(--write); fi
+          python -u run_lee_master_screening.py "${opts[@]}"

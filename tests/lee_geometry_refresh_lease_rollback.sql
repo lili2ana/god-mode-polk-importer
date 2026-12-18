@@ -17,7 +17,7 @@ SET LOCAL god_mode.writes_enabled='1';
 CREATE TEMP TABLE bridge_fixture_ids ON COMMIT DROP AS
 SELECT repeat('0',16)||i::text AS parcel_id,
   CASE i WHEN 1 THEN 'human' WHEN 2 THEN 'county_conflict'
-    WHEN 3 THEN 'positive' ELSE 'stale_cache' END AS scenario
+    WHEN 3 THEN 'managed' ELSE 'stale_cache' END AS scenario
 FROM generate_series(1,4) i;
 DO $$
 BEGIN
@@ -37,9 +37,10 @@ INSERT INTO god_mode_ops.fema_nfhl_static_datasets
 SELECT fema,'NFHL_12071C','https://msc.fema.gov/portal/downloadProduct?productID=NFHL_12071C',
   md5(fema::text)||md5(fema::text),1,'VALIDATED' FROM bridge_fixture_sources;
 INSERT INTO god_mode_ops.nwi_static_datasets
-  (dataset_id,source_url,archive_sha256,feature_count,load_status,validated_at)
+  (dataset_id,source_url,archive_sha256,feature_count,load_status,validated_at,import_scope)
 SELECT nwi,'https://documentst.ecosphere.fws.gov/wetlands/data/State-Downloads/FL_geopackage_wetlands.zip',
-  md5(nwi::text)||md5(nwi::text),1,'VALIDATED',now() FROM bridge_fixture_sources;
+  md5(nwi::text)||md5(nwi::text),1,'VALIDATED',now(),
+  extensions.ST_MakeEnvelope(-81.66,26.59,-81.63,26.61,4326) FROM bridge_fixture_sources;
 INSERT INTO god_mode_ops.lee_tax_report_import_batches
   (batch_id,source_url,archive_sha256,row_count,validation_status,report_generated_date)
 SELECT tax,'https://county-taxes.net/fl-lee/reports',md5(tax::text)||md5(tax::text),3,
@@ -130,48 +131,53 @@ UPDATE god_mode_ops.lee_master_screening m SET geometry_verified=true,fema_verif
   eligible_for_contact=true FROM bridge_fixture_ids f
 WHERE m.parcel_id=f.parcel_id AND f.scenario='stale_cache';
 
--- Two earlier eligible parcels are unavailable (human lead and county mismatch).
--- A one-parcel batch must still reach the later positive fixture.
-SELECT god_mode_ops.bridge_lee_master_to_held_leads(1);
-SELECT god_mode_ops.bridge_lee_master_to_held_leads(1);
+-- A current geometry lease cannot clear the independent advisory NWI hold.
 DO $$
 BEGIN
-  IF (SELECT count(*) FROM god_mode_ops.lee_held_lead_bridge b JOIN bridge_fixture_ids f USING(parcel_id)
-      WHERE f.scenario='positive' AND b.bridge_state='ACTIVE_HELD')<>1 THEN
-    RAISE EXCEPTION 'Positive held-lead authorized path failed'; END IF;
-  IF EXISTS(SELECT 1 FROM god_mode_ops.lee_held_lead_bridge b JOIN bridge_fixture_ids f USING(parcel_id)
-      WHERE f.scenario IN ('human','county_conflict','stale_cache')) THEN
-    RAISE EXCEPTION 'Human lead or forged cached eligibility was claimed'; END IF;
-  IF (SELECT count(*) FROM public.leads l JOIN public.properties p ON p.id=l.property_id
-      JOIN bridge_fixture_ids f USING(parcel_id) WHERE f.scenario='positive')<>1 THEN
-    RAISE EXCEPTION 'Repeated bridge execution created duplicates'; END IF;
+  IF NOT EXISTS(SELECT 1 FROM god_mode_ops.v_lee_master_screening_source s
+      JOIN bridge_fixture_ids f USING(parcel_id) WHERE scenario='managed'
+        AND s.geometry_verified AND s.evidence_screening_status='HOLD_NWI_EVIDENCE') THEN
+    RAISE EXCEPTION 'Current geometry proof failed to preserve the independent NWI hold';
+  END IF;
+END $$;
+SELECT god_mode_ops.bridge_lee_master_to_held_leads(1000);
+DO $$
+BEGIN
+  IF EXISTS(SELECT 1 FROM god_mode_ops.lee_held_lead_bridge b JOIN bridge_fixture_ids f USING(parcel_id)) THEN
+    RAISE EXCEPTION 'Advisory evidence or forged cached eligibility created a fixture lead';
+  END IF;
 END $$;
 
-UPDATE god_mode_ops.lee_tax_report_import_batches SET report_generated_date=current_date-91
-WHERE batch_id=(SELECT tax FROM bridge_fixture_sources);
+-- Seed a previously managed held lead to test revocation under the current gate.
+INSERT INTO public.properties(parcel_id,county)
+SELECT parcel_id,'Lee County' FROM bridge_fixture_ids WHERE scenario='managed';
+INSERT INTO public.leads(property_id,status,priority,outreach_status,notes)
+SELECT p.id,'evidence_review_hold',0,'held',
+  'Managed Lee evidence review hold. No contact enrichment, CRM export, acquisition approval or outreach authorized.'
+FROM public.properties p JOIN bridge_fixture_ids f USING(parcel_id) WHERE scenario='managed';
+INSERT INTO god_mode_ops.lee_held_lead_bridge(parcel_id,property_id,lead_id,bridge_state,reason)
+SELECT p.parcel_id,p.id,l.id,'ACTIVE_HELD','READY_FOR_HELD_REVIEW'
+FROM public.properties p JOIN public.leads l ON l.property_id=p.id
+JOIN bridge_fixture_ids f USING(parcel_id) WHERE scenario='managed';
 SELECT god_mode_ops.bridge_lee_master_to_held_leads(1000);
 DO $$
 BEGIN
   IF NOT EXISTS(SELECT 1 FROM god_mode_ops.lee_held_lead_bridge b
       JOIN bridge_fixture_ids f USING(parcel_id) JOIN public.leads l ON l.id=b.lead_id
-      WHERE f.scenario='positive' AND b.bridge_state='REVOKED_HELD'
+      WHERE f.scenario='managed' AND b.bridge_state='REVOKED_HELD'
       AND l.status='evidence_expired_hold' AND l.outreach_status='held') THEN
-    RAISE EXCEPTION 'Evidence expiry did not revoke the managed held lead'; END IF;
+    RAISE EXCEPTION 'Current evidence hold did not revoke the managed held lead'; END IF;
 END $$;
-UPDATE god_mode_ops.lee_tax_report_import_batches SET report_generated_date=current_date
-WHERE batch_id=(SELECT tax FROM bridge_fixture_sources);
-SELECT god_mode_ops.bridge_lee_master_to_held_leads(1000);
+
 UPDATE public.leads l SET status='operator_review',outreach_status='do_not_contact'
 FROM god_mode_ops.lee_held_lead_bridge b JOIN bridge_fixture_ids f USING(parcel_id)
-WHERE l.id=b.lead_id AND f.scenario='positive';
-UPDATE god_mode_ops.lee_tax_report_import_batches SET report_generated_date=current_date-91
-WHERE batch_id=(SELECT tax FROM bridge_fixture_sources);
+WHERE l.id=b.lead_id AND f.scenario='managed';
 SELECT god_mode_ops.bridge_lee_master_to_held_leads(1000);
 DO $$
 BEGIN
   IF NOT EXISTS(SELECT 1 FROM god_mode_ops.lee_held_lead_bridge b
       JOIN bridge_fixture_ids f USING(parcel_id) JOIN public.leads l ON l.id=b.lead_id
-      WHERE f.scenario='positive' AND b.bridge_state='MANUAL_CONTROL'
+      WHERE f.scenario='managed' AND b.bridge_state='MANUAL_CONTROL'
       AND l.status='operator_review' AND l.outreach_status='do_not_contact') THEN
     RAISE EXCEPTION 'Operator override was overwritten'; END IF;
   IF EXISTS(SELECT 1 FROM public.leads l JOIN public.properties p ON p.id=l.property_id

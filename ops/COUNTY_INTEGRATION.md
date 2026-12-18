@@ -13,9 +13,10 @@ from recorded legal evidence. New code does not equate proximity with access.
 4. `frontage.sql` (PostGIS 3.3.7, EPSG:26917)
 5. `county_preflight.sql`
 6. `county_gis_queue.sql`
-7. `qualification_gate.sql`
-8. `county_dd_bridge.sql`
-9. `county_automation.sql`
+7. `distress_evidence.sql`
+8. `qualification_gate.sql`
+9. `county_dd_bridge.sql`
+10. `county_automation.sql`
 
 Keep the operational SQL outside migration history until a reviewed migration is
 generated. All new entry points are SECURITY INVOKER in the private schema;

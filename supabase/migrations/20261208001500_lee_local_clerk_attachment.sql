@@ -100,4 +100,3 @@ BEGIN
   RETURN NEW;
 END $$;
 REVOKE ALL ON FUNCTION god_mode_ops.bind_lee_qualification_intake() FROM PUBLIC,anon,authenticated;
-

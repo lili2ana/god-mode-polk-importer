@@ -34,6 +34,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   source-verified-only:
+    if: github.repository == 'lili2ana/god-mode-polk-importer' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -60,7 +61,8 @@ jobs:
           python - <<'PY'
           import os
           from run_lee_master_screening import staging_dsn_is_safe
-          assert staging_dsn_is_safe(os.environ.get('STAGING_SUPABASE_DB_URL','')), 'BLOCKED: staging-only DSN secret absent or invalid'
+          if not staging_dsn_is_safe(os.environ.get('STAGING_SUPABASE_DB_URL', '')):
+              raise SystemExit('BLOCKED: staging-only DSN secret absent or invalid')
           print('PASS: staging-only DB host/user verified')
           PY
       - name: Install optional staging root CA

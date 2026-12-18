@@ -26,6 +26,7 @@ begin
   when 'lis_pendens' then true
   when 'notice_of_default' then true
   when 'tax_certificate_delinquency' then coalesce((d->>'amount_due')::numeric>0
+   and (d->>'amount_due')::numeric<'Infinity'::numeric
    and (d->>'delinquent_since')::date < (current_date-interval '12 months')::date,false)
   else false end;
 exception when others then return false;

@@ -27,6 +27,11 @@ MODE = 'LEE_CLERK_LOOKUP_HINTS_V1'
 MAX_SOURCE_AGE_DAYS = 45
 MAX_SNAPSHOT_AGE_HOURS = 26
 MAX_CAPTURE_AGE_HOURS = 26
+ESTATE_DOCUMENT_TYPES = {
+    'WILL', 'LAST WILL AND TESTAMENT', 'ORDER ADMITTING WILL TO PROBATE',
+    'LETTERS OF ADMINISTRATION', 'LETTERS TESTAMENTARY',
+    'ORDER OF SUMMARY ADMINISTRATION', 'PERSONAL REPRESENTATIVE DEED',
+}
 SALES_CODE_URL = 'https://www.leepa.org/Docs/Codes/salequalcodes_aft01012020.pdf'
 
 
@@ -217,7 +222,7 @@ def _capture_history(path, targets, now):
                     or any(item.get('provenance_status')=='LOCAL_ATTACHMENT_UNVERIFIED' for item in (receipt,evidence))):
                 raise ValueError('Local provenance is not an observed official capture')
             parcel = row['parcel_id']
-            state = history.setdefault(parcel,dict(last_capture=capture,complete_deeds=[]))
+            state = history.setdefault(parcel,dict(last_capture=capture,complete_deeds=[],estate_hints=[]))
             state['last_capture'] = max(state['last_capture'],capture)
             doc_type = metadata.get('clerk_document_type')
             doc_type = ' '.join(doc_type.upper().split()) if doc_type else None
@@ -225,7 +230,8 @@ def _capture_history(path, targets, now):
                        row.get('owner_name_snapshot'),metadata.get('lookup_monthly_references_sha256'))
             key = (parcel,int(metadata['source_document_id']),metadata['source_page_numbers'][0])
             item = dict(reference=reference,total=metadata['source_document_total_pages'],
-                        doc_type=doc_type,binding=binding,last_capture=capture)
+                        doc_type=doc_type,binding=binding,last_capture=capture,
+                        record_date=metadata.get('record_date'))
             if key not in latest_pages or capture>latest_pages[key][0]['last_capture']:
                 latest_pages[key] = [item]
             elif capture==latest_pages[key][0]['last_capture']:
@@ -241,6 +247,15 @@ def _capture_history(path, targets, now):
         first = items[0]
         if any(any(item[field]!=first[field] for field in ('reference','total','doc_type','binding'))
                for item in items): continue
+        if (first['doc_type'] in ESTATE_DOCUMENT_TYPES
+                and all(item['record_date'] == first['record_date'] for item in items)):
+            covered = {page for page,_ in pages}
+            history[key[0]]['estate_hints'].append(dict(
+                parcel_id=key[0], instrument_reference=first['reference'],
+                document_type=first['doc_type'], record_date=first['record_date'],
+                captured_at=min(item['last_capture'] for item in items).isoformat(),
+                captured_pages=len(covered), document_pages=first['total'],
+                verification_status='REVIEW_REQUIRED'))
         if first['doc_type'] not in {'DEED','QUITCLAIM DEED','QUIT CLAIM DEED','WARRANTY DEED',
                 'SPECIAL WARRANTY DEED','TAX DEED','CORRECTIVE DEED','PERSONAL REPRESENTATIVE DEED',
                 'TRUSTEE DEED','CERTIFICATE OF TITLE'}: continue
@@ -374,8 +389,18 @@ def build_queue(targets_owners_json, monthly_archive, source_manifest_json, limi
             latest['last_capture'] if latest else prior['last_capture'] if prior else datetime(1970,1,1,tzinfo=timezone.utc),
             item['parcel_id'])
     queue = sorted(entries,key=rank)[:limit]
+    estate_hints = [hint for item in history.values() for hint in item['estate_hints']]
+    # Prefer recent recorded instruments, then fresh captures. An older
+    # instrument can still matter and remains available for case review.
+    def estate_rank(hint):
+        record_date = date.fromisoformat(hint['record_date']) if hint['record_date'] else date.min
+        if record_date > now.date():
+            record_date = date.min
+        return (record_date, hint['captured_at'])
+
+    estate_queue = sorted(estate_hints,key=estate_rank,reverse=True)[:limit]
     return dict(schema_version=1,mode=MODE,project_id=PROJECT,prepared_at=now.isoformat(),
-        target_snapshot=snapshot,monthly_source=proof,limit=limit,queue=queue,
+        target_snapshot=snapshot,monthly_source=proof,limit=limit,queue=queue,estate_review_queue=estate_queue,
         summary=dict(current_targets=len(targets),selected=len(queue),
             ready_for_lookup=sum(not item['hold_reasons'] for item in queue),
             held=sum(bool(item['hold_reasons']) for item in queue),
@@ -383,6 +408,7 @@ def build_queue(targets_owners_json, monthly_archive, source_manifest_json, limi
             never_captured_waiting=sum(item[4]==0 for item in work),
             followup_waiting=sum(item[4]==1 for item in work),historical_refresh_waiting=sum(item[4]==2 for item in work),
             ready_lookup_waiting=sum(not item['hold_reasons'] for item in entries),
+            estate_hints_waiting=len(estate_hints),
             held_waiting=sum(bool(item['hold_reasons']) for item in entries),
             held_waiting_reasons=dict(Counter(reason for item in entries for reason in item['hold_reasons'])),
             database_writes=0,remote_calls=0,ownership_or_access_approvals=0,outreach_sent=0),

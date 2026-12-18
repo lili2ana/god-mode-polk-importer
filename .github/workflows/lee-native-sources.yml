@@ -27,6 +27,12 @@ on:
       - 'tests/test_lee_tax_browser*'
       - 'tests/lee_browser_tax*'
   workflow_dispatch:
+    inputs:
+      write:
+        description: Enable staging writes on main
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: '37 8 * * *'
 permissions:
@@ -35,51 +41,39 @@ concurrency:
   group: lee-staging-source-verified-spatial
   cancel-in-progress: false
 env:
-  STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
-  SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
+  WRITE_REQUESTED: ${{ github.repository == 'lili2ana/god-mode-polk-importer' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.write == true }}
 jobs:
   verify:
+    if: github.repository == 'lili2ana/god-mode-polk-importer' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
       - run: python -m unittest discover -s tests -p 'test_lee*.py' -v
-      - name: Configure optional staging CA
+      - name: Verify staging identity and guards before an explicit write
+        if: env.WRITE_REQUESTED == 'true'
+        env:
+          STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+          SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
         run: |
           python - <<'PY'
-          import os,pathlib
+          import os
+          from pathlib import Path
+          from check_lee_staging_preflight import main
+
           cert=os.environ.get('SUPABASE_DB_CA_CERT','').strip()
           if cert:
-              p=pathlib.Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
-              p.write_text(cert+'\n')
-              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
+              path=Path(os.environ['RUNNER_TEMP'])/'staging-ca.pem'
+              path.write_text(cert+'\n')
+              os.environ['PGSSLROOTCERT']=str(path)
+          raise SystemExit(main())
           PY
-      - name: Verify deployed write guards
-        run: python run_lee_write_guard_check.py
-      - name: Prove held-lead lifecycle and preserve operator changes with rollback
-        run: |
-          python - <<'PY'
-          import pathlib
-          from run_lee_nwi_local_postgis import open_staging_connection,read_database_dsn
-          conn=open_staging_connection(read_database_dsn())
-          conn.autocommit=True
-          try:
-              with conn.cursor() as cur:
-                  for name in ('lee_held_lead_bridge_rollback.sql','lee_native_tax_status_rollback.sql',
-                               'lee_qualification_intake_rollback.sql','lee_qualification_review_queue_rollback.sql',
-                               'lee_local_clerk_attachment_rollback.sql'):
-                      cur.execute(pathlib.Path('tests',name).read_text())
-                      print(cur.fetchall())
-          finally:conn.close()
-          PY
-      - name: Prove native imports preserve manual batch ownership with rollback
-        run: python tests/lee_native_batch_ownership_rollback.py
-      - name: Prove wrong-year and corrupt collector observations cannot confirm ingestion
-        run: python tests/lee_browser_tax_receipt_rollback.py
   source:
     needs: verify
     strategy:
@@ -88,8 +82,13 @@ jobs:
         source: [appraiser, tax]
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+      SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -104,11 +103,13 @@ jobs:
               p.write_text(cert+'\n')
               with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
           PY
-      - name: Download, reconcile and persist current official source
+      - name: Download and reconcile current official appraiser source
         if: matrix.source == 'appraiser'
-        env:
-          SOURCE: ${{ matrix.source }}
-        run: python -u run_lee_native_sources.py --source "$SOURCE" --write --download-dir "$RUNNER_TEMP/lee-$SOURCE" --output "source-$SOURCE.json"
+        run: |
+          opts=()
+          if [[ "$WRITE_REQUESTED" == 'true' ]]; then opts+=(--write); fi
+          python -u run_lee_native_sources.py --source appraiser "${opts[@]}" \
+            --download-dir "$RUNNER_TEMP/lee-appraiser" --output source-appraiser.json
       - name: Verify archived Clerk pages and complete deed page coverage read-only
         if: matrix.source == 'tax'
         run: python check_lee_clerk_intake_receipt.py --output source-clerk.json
@@ -129,11 +130,17 @@ jobs:
           if-no-files-found: warn
   report:
     needs: [verify, source]
-    if: always()
+    if: always() && needs.verify.result != 'skipped' && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      STAGING_SUPABASE_DB_URL: ${{ secrets.STAGING_SUPABASE_DB_URL }}
+      SUPABASE_DB_CA_CERT: ${{ secrets.SUPABASE_DB_CA_CERT }}
+      SOURCE_SUCCEEDED: ${{ needs.source.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -148,12 +155,18 @@ jobs:
               p.write_text(cert+'\n')
               with open(os.environ['GITHUB_ENV'],'a') as f:f.write('PGSSLROOTCERT='+str(p)+'\n')
           PY
-      - name: Refresh evidence screening
+      - name: Evaluate evidence screening
         if: needs.verify.result == 'success'
-        run: python run_lee_master_screening.py --write
-      - name: Execute held review bridge
+        run: |
+          opts=()
+          if [[ "$WRITE_REQUESTED" == 'true' && "$SOURCE_SUCCEEDED" == 'true' ]]; then opts+=(--write); fi
+          python run_lee_master_screening.py "${opts[@]}"
+      - name: Evaluate held review bridge
         if: needs.verify.result == 'success'
-        run: python run_lee_held_lead_bridge.py --write --limit 1000
+        run: |
+          opts=()
+          if [[ "$WRITE_REQUESTED" == 'true' && "$SOURCE_SUCCEEDED" == 'true' ]]; then opts+=(--write); fi
+          python run_lee_held_lead_bridge.py "${opts[@]}" --limit 1000
       - name: Recheck unresolved identities and quarantined FEMA features read-only
         if: needs.verify.result == 'success'
         run: python lee_source_reconciliation.py --output source-reconciliation.json
